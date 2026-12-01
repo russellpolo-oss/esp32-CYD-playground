@@ -4,11 +4,16 @@
 #include "defaults.h"
 #include "common.cpp"
 #include "common_touch.cpp"
+#include "common_stats.cpp"
 
 #include <SD.h>
 #include <TJpg_Decoder.h>
 #include <PNGdec.h>
+#undef INTELSHORT
+#undef INTELLONG
+#include <AnimatedGIF.h>
 #include <ctype.h>
+#include <stdlib.h>
 #include <string.h>
 
 namespace {
@@ -22,6 +27,8 @@ const int LIST_LINE_HEIGHT = 11;
 const int LIST_MAX_ROWS = 16;
 const size_t SD_PATH_CAPACITY = 192;
 const uint8_t MAX_DIRECTORY_DEPTH = 8;
+const uint32_t GIF_FRAME_INTERVAL_MS = 100;
+const uint32_t STATS_DUMP_INTERVAL_MS = 10000;
 
 struct VisibleEntry {
     char path[SD_PATH_CAPACITY];
@@ -34,17 +41,38 @@ struct VisibleEntry {
 
 PNG pngDecoder;
 File pngFile;
+AnimatedGIF gifDecoder;
+File gifFile;
 int displayedRows = 0;
 uint32_t entryCount = 0;
 uint32_t fileCount = 0;
 uint32_t directoryCount = 0;
 bool listTruncated = false;
 bool showingImage = false;
+bool gifFileOpen = false;
+bool gifPlaybackActive = false;
+bool gifNeedsReset = false;
+bool gifFrameStartPending = false;
+bool gifPreviousFrameValid = false;
 bool touchWasDown = false;
 bool touchArmed = false;
 uint32_t lastTouchTime = 0;
+uint32_t lastStatsDump = 0;
+uint32_t nextGifFrameAt = 0;
+int32_t gifFrameCount = 0;
+int32_t gifFramesDisplayed = 0;
 int imageOffsetX = 0;
 int imageOffsetY = 0;
+int gifPreviousFrameX = 0;
+int gifPreviousFrameY = 0;
+int gifPreviousFrameWidth = 0;
+int gifPreviousFrameHeight = 0;
+int gifBufferX = 0;
+int gifBufferY = 0;
+int gifBufferWidth = 0;
+int gifBufferHeight = 0;
+char gifPath[SD_PATH_CAPACITY];
+uint16_t *gifCanvasBuffer = nullptr;
 VisibleEntry visibleEntries[LIST_MAX_ROWS];
 uint16_t pngLineBuffer[SCREEN_WIDTH];
 
@@ -99,6 +127,9 @@ bool makeEntryPath(const char *parentPath, const char *name,
 void drawListingScreen();
 void handleTouch();
 void showListingSummary();
+void processGifPlayback();
+void closeGifPlayback();
+void releaseGifCanvas();
 
 bool jpgOutput(int16_t x, int16_t y, uint16_t width, uint16_t height,
     uint16_t *pixels) {
@@ -146,6 +177,113 @@ int pngDraw(PNGDRAW *draw) {
     tft.drawRGBBitmap(imageOffsetX, imageOffsetY + draw->y,
         pngLineBuffer, draw->iWidth, 1);
     return 1;
+}
+
+void *gifOpen(const char *filename, int32_t *size) {
+    gifFile = SD.open(filename, FILE_READ);
+    if (!gifFile) {
+        *size = 0;
+        return nullptr;
+    }
+    *size = static_cast<int32_t>(gifFile.size());
+    return &gifFile;
+}
+
+void gifClose(void *handle) {
+    File *file = static_cast<File *>(handle);
+    if (file != nullptr && *file) {
+        file->close();
+    }
+}
+
+int32_t gifRead(GIFFILE *file, uint8_t *buffer, int32_t length) {
+    File *source = static_cast<File *>(file->fHandle);
+    if (source == nullptr || !*source || length <= 0) {
+        return 0;
+    }
+
+    int32_t remaining = file->iSize - file->iPos;
+    if (remaining <= 0) {
+        return 0;
+    }
+    int32_t bytesToRead = length;
+    if (remaining < bytesToRead) {
+        bytesToRead = remaining - 1;
+    }
+    if (bytesToRead <= 0) {
+        return 0;
+    }
+    int32_t bytesRead = static_cast<int32_t>(source->read(
+        buffer, static_cast<size_t>(bytesToRead)));
+    file->iPos = static_cast<int32_t>(source->position());
+    return bytesRead;
+}
+
+int32_t gifSeek(GIFFILE *file, int32_t position) {
+    File *source = static_cast<File *>(file->fHandle);
+    if (source == nullptr || !*source || position < 0 ||
+        !source->seek(static_cast<uint32_t>(position))) {
+        return -1;
+    }
+    file->iPos = static_cast<int32_t>(source->position());
+    return file->iPos;
+}
+
+void gifDraw(GIFDRAW *draw) {
+    if (gifCanvasBuffer == nullptr) {
+        return;
+    }
+
+    if (gifFrameStartPending) {
+        if (gifPreviousFrameValid) {
+            for (int y = gifPreviousFrameY;
+                y < gifPreviousFrameY + gifPreviousFrameHeight; ++y) {
+                int bufferY = y - gifBufferY;
+                int bufferX = gifPreviousFrameX - gifBufferX;
+                memset(gifCanvasBuffer + bufferY * gifBufferWidth +
+                    bufferX, 0,
+                    gifPreviousFrameWidth * sizeof(uint16_t));
+            }
+        }
+
+        int frameX = imageOffsetX + draw->iX;
+        int frameY = imageOffsetY + draw->iY;
+        gifPreviousFrameX = max(0, frameX);
+        gifPreviousFrameY = max(0, frameY);
+        gifPreviousFrameWidth = min(SCREEN_WIDTH, frameX + draw->iWidth) -
+            gifPreviousFrameX;
+        gifPreviousFrameHeight = min(SCREEN_HEIGHT, frameY + draw->iHeight) -
+            gifPreviousFrameY;
+        gifPreviousFrameValid = gifPreviousFrameWidth > 0 &&
+            gifPreviousFrameHeight > 0;
+        gifFrameStartPending = false;
+    }
+
+    int lineX = imageOffsetX + draw->iX;
+    int screenY = imageOffsetY + draw->iY + draw->y;
+    int sourceX = max(0, -lineX);
+    int screenX = max(0, lineX);
+    int width = min(draw->iWidth - sourceX, SCREEN_WIDTH - screenX);
+    if (screenY < 0 || screenY >= SCREEN_HEIGHT || width <= 0) {
+        return;
+    }
+
+    uint8_t *pixels = draw->pPixels;
+    uint16_t *destination = gifCanvasBuffer +
+        (screenY - gifBufferY) * gifBufferWidth +
+        (screenX - gifBufferX);
+    for (int x = sourceX; x < sourceX + width; ++x) {
+        if (!draw->ucHasTransparency || pixels[x] != draw->ucTransparent) {
+            destination[x - sourceX] = draw->pPalette[pixels[x]];
+        }
+    }
+}
+
+void releaseGifCanvas() {
+    free(gifCanvasBuffer);
+    gifCanvasBuffer = nullptr;
+    gifBufferWidth = 0;
+    gifBufferHeight = 0;
 }
 
 void showImageError(const char *message) {
@@ -225,6 +363,167 @@ void displayPng(const char *path) {
     Serial.println(path);
 }
 
+bool openGif(const char *path) {
+    if (!gifDecoder.open(path, gifOpen, gifClose, gifRead, gifSeek, gifDraw)) {
+        gifFileOpen = false;
+        return false;
+    }
+    gifFileOpen = true;
+    return true;
+}
+
+void displayGif(const char *path) {
+    int written = snprintf(gifPath, sizeof(gifPath), "%s", path);
+    if (written < 0 || static_cast<size_t>(written) >= sizeof(gifPath)) {
+        showImageError("GIF path is too long");
+        return;
+    }
+
+    tft.fillScreen(ILI9341_BLACK);
+    gifPreviousFrameValid = false;
+    gifFrameStartPending = false;
+    releaseGifCanvas();
+    if (!openGif(gifPath)) {
+        showImageError("Could not open GIF image");
+        return;
+    }
+
+    GIFINFO info;
+    if (!gifDecoder.getInfo(&info) || info.iFrameCount <= 0) {
+        gifDecoder.close();
+        gifFileOpen = false;
+        showImageError("Could not read GIF frames");
+        return;
+    }
+    gifDecoder.reset();
+
+    int width = gifDecoder.getCanvasWidth();
+    int height = gifDecoder.getCanvasHeight();
+    if (width <= 0 || height <= 0) {
+        gifDecoder.close();
+        gifFileOpen = false;
+        showImageError("GIF dimensions are not supported");
+        return;
+    }
+
+    imageOffsetX = (SCREEN_WIDTH - width) / 2;
+    imageOffsetY = (SCREEN_HEIGHT - height) / 2;
+    gifBufferX = max(0, imageOffsetX);
+    gifBufferY = max(0, imageOffsetY);
+    gifBufferWidth = min(SCREEN_WIDTH, imageOffsetX + width) - gifBufferX;
+    gifBufferHeight = min(SCREEN_HEIGHT, imageOffsetY + height) - gifBufferY;
+    if (gifBufferWidth <= 0 || gifBufferHeight <= 0) {
+        gifDecoder.close();
+        gifFileOpen = false;
+        showImageError("GIF canvas is outside the display");
+        return;
+    }
+
+    size_t canvasBytes = static_cast<size_t>(gifBufferWidth) *
+        gifBufferHeight * sizeof(uint16_t);
+    gifCanvasBuffer = static_cast<uint16_t *>(malloc(canvasBytes));
+    if (gifCanvasBuffer == nullptr) {
+        gifDecoder.close();
+        gifFileOpen = false;
+        showImageError("Not enough memory for GIF buffer");
+        return;
+    }
+    memset(gifCanvasBuffer, 0, canvasBytes);
+
+    int frameDelay = 0;
+    gifFrameStartPending = true;
+    int frameResult = gifDecoder.playFrame(false, &frameDelay);
+    if (frameResult < 0 || gifDecoder.getLastError() != GIF_SUCCESS) {
+        gifDecoder.close();
+        gifFileOpen = false;
+        releaseGifCanvas();
+        showImageError("GIF decode failed");
+        return;
+    }
+    tft.drawRGBBitmap(gifBufferX, gifBufferY, gifCanvasBuffer,
+        gifBufferWidth, gifBufferHeight);
+
+    showingImage = true;
+    gifFrameCount = info.iFrameCount;
+    gifFramesDisplayed = 1;
+    gifNeedsReset = gifFramesDisplayed >= gifFrameCount;
+    gifPlaybackActive = gifFrameCount > 1;
+    nextGifFrameAt = millis() + GIF_FRAME_INTERVAL_MS;
+    if (!gifPlaybackActive) {
+        gifDecoder.close();
+        gifFileOpen = false;
+        releaseGifCanvas();
+    }
+    Serial.print("Displaying GIF: ");
+    Serial.println(path);
+}
+
+void processGifPlayback() {
+    if (!gifPlaybackActive ||
+        static_cast<int32_t>(millis() - nextGifFrameAt) < 0) {
+        return;
+    }
+    if (!selectSdBus()) {
+        Serial.println("ERROR: Could not configure SD card SPI bus for GIF");
+        gifPlaybackActive = false;
+        if (!selectTouchBus()) {
+            Serial.println("ERROR: Could not restore touchscreen SPI bus");
+        }
+        return;
+    }
+
+    if (gifNeedsReset) {
+        gifDecoder.reset();
+        gifFramesDisplayed = 0;
+        size_t canvasBytes = static_cast<size_t>(gifBufferWidth) *
+            gifBufferHeight * sizeof(uint16_t);
+        memset(gifCanvasBuffer, 0, canvasBytes);
+        gifPreviousFrameValid = false;
+        gifNeedsReset = false;
+    }
+
+    int frameDelay = 0;
+    gifFrameStartPending = true;
+    int frameResult = gifDecoder.playFrame(false, &frameDelay);
+    if (frameResult < 0 || gifDecoder.getLastError() != GIF_SUCCESS) {
+        gifDecoder.close();
+        gifFileOpen = false;
+        gifPlaybackActive = false;
+        releaseGifCanvas();
+        showImageError("GIF playback failed");
+    } else {
+        tft.drawRGBBitmap(gifBufferX, gifBufferY, gifCanvasBuffer,
+            gifBufferWidth, gifBufferHeight);
+        ++gifFramesDisplayed;
+        gifNeedsReset = gifFramesDisplayed >= gifFrameCount;
+    }
+    nextGifFrameAt = millis() + GIF_FRAME_INTERVAL_MS;
+    if (!selectTouchBus()) {
+        Serial.println("ERROR: Could not restore touchscreen SPI bus");
+    }
+}
+
+void closeGifPlayback() {
+    gifPlaybackActive = false;
+    gifNeedsReset = false;
+    gifFrameStartPending = false;
+    gifPreviousFrameValid = false;
+    gifFrameCount = 0;
+    gifFramesDisplayed = 0;
+    if (gifFileOpen) {
+        if (selectSdBus()) {
+            gifDecoder.close();
+            gifFileOpen = false;
+        } else {
+            Serial.println("ERROR: Could not configure SD card SPI bus to close GIF");
+        }
+    }
+    releaseGifCanvas();
+    if (!selectTouchBus()) {
+        Serial.println("ERROR: Could not restore touchscreen SPI bus");
+    }
+}
+
 void displayImage(const char *path) {
     if (!selectSdBus()) {
         Serial.println("ERROR: Could not configure SD card SPI bus");
@@ -237,6 +536,8 @@ void displayImage(const char *path) {
         displayJpeg(path);
     } else if (hasExtension(path, ".png")) {
         displayPng(path);
+    } else if (hasExtension(path, ".gif")) {
+        displayGif(path);
     }
     if (!selectTouchBus()) {
         Serial.println("ERROR: Could not restore touchscreen SPI bus");
@@ -268,7 +569,7 @@ void printEntryToDisplay(const char *name, const char *path,
     tft.setTextSize(1);
     bool isImage = !isDirectory &&
         (hasExtension(name, ".jpg") || hasExtension(name, ".jpeg") ||
-            hasExtension(name, ".png"));
+            hasExtension(name, ".png") || hasExtension(name, ".gif"));
     tft.setTextColor(isDirectory ? ILI9341_CYAN :
         (isImage ? ILI9341_YELLOW : ILI9341_WHITE));
     int textX = 8 + min(static_cast<int>(depth) * 8, 48);
@@ -444,6 +745,7 @@ void handleTouch() {
 
     if (showingImage) {
         Serial.println("Clicked image view; not a file-list item.");
+        closeGifPlayback();
         drawListingScreen();
         return;
     }
@@ -466,7 +768,7 @@ void handleTouch() {
     }
 
     if (!entry.isImage) {
-        Serial.print("Clicked file is not a PNG/JPG: ");
+        Serial.print("Clicked file is not a supported image: ");
         Serial.println(entry.name);
         return;
     }
@@ -485,7 +787,9 @@ void handleTouch() {
 void setup() {
     setup_display();
     setup_touch();
+    lastStatsDump = millis();
     TJpgDec.setCallback(jpgOutput);
+    gifDecoder.begin(LITTLE_ENDIAN_PIXELS);
     touchArmed = false;
 
     tft.fillScreen(ILI9341_BLACK);
@@ -531,5 +835,12 @@ void setup() {
 
 void loop() {
     handleTouch();
+    processGifPlayback();
+
+    if (millis() - lastStatsDump >= STATS_DUMP_INTERVAL_MS) {
+        dump_stats_serial();
+        lastStatsDump = millis();
+    }
+
     delay(10);
 }
