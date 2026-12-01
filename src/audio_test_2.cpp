@@ -12,6 +12,8 @@ enum class SoundEffect : uint8_t {
 namespace {
 
 const uint8_t AUDIO_PIN = 26;
+const uint32_t AUDIO_TASK_STACK = 2048;
+const UBaseType_t AUDIO_TASK_PRIORITY = 1;
 
 enum class SoundPhase : uint8_t {
     Idle,
@@ -26,34 +28,15 @@ uint8_t risingStep = 0;
 uint8_t explosionBurst = 0;
 int explosionFrequency = 500;
 
+TaskHandle_t audioTaskHandle = nullptr;
+QueueHandle_t soundQueue = nullptr;
+
 void showStatus(const char *message) {
     tft.fillRect(0, 92, SCREEN_WIDTH, 48, ILI9341_BLACK);
     tft.setTextSize(2);
     tft.setTextColor(ILI9341_CYAN);
     tft.setCursor(24, 104);
     tft.println(message);
-}
-
-}
-
-void startSound(SoundEffect effect) {
-    nextSoundUpdate = millis();
-
-    switch (effect) {
-    case SoundEffect::RisingTone:
-        risingStep = 0;
-        currentPhase = SoundPhase::RisingTone;
-        break;
-    case SoundEffect::Explosion:
-        explosionBurst = 0;
-        explosionFrequency = 500;
-        currentPhase = SoundPhase::ExplosionBursts;
-        break;
-    }
-}
-
-bool isSoundPlaying() {
-    return currentPhase != SoundPhase::Idle;
 }
 
 void processSound() {
@@ -64,6 +47,7 @@ void processSound() {
     switch (currentPhase) {
     case SoundPhase::Idle:
         break;
+
     case SoundPhase::RisingTone:
         if (risingStep > 60) {
             noTone(AUDIO_PIN);
@@ -74,6 +58,7 @@ void processSound() {
         ++risingStep;
         nextSoundUpdate = millis() + 8;
         break;
+
     case SoundPhase::ExplosionBursts:
         if (explosionBurst >= 18) {
             currentPhase = SoundPhase::ExplosionFall;
@@ -84,6 +69,7 @@ void processSound() {
         ++explosionBurst;
         nextSoundUpdate = millis() + random(6, 16);
         break;
+
     case SoundPhase::ExplosionFall:
         if (explosionFrequency < 80) {
             noTone(AUDIO_PIN);
@@ -97,36 +83,80 @@ void processSound() {
     }
 }
 
+void audioTask(void *param) {
+    SoundEffect effect;
+    for (;;) {
+        if (xQueueReceive(soundQueue, &effect, portMAX_DELAY) == pdTRUE) {
+            nextSoundUpdate = millis();
+
+            switch (effect) {
+            case SoundEffect::RisingTone:
+                risingStep = 0;
+                currentPhase = SoundPhase::RisingTone;
+                break;
+            case SoundEffect::Explosion:
+                explosionBurst = 0;
+                explosionFrequency = 500;
+                currentPhase = SoundPhase::ExplosionBursts;
+                break;
+            }
+
+            while (currentPhase != SoundPhase::Idle) {
+                processSound();
+                vTaskDelay(1);
+            }
+        }
+    }
+}
+
+} // namespace
+
+void startSound(SoundEffect effect) {
+    if (soundQueue) {
+        xQueueSend(soundQueue, &effect, 0);
+    }
+}
+
+bool isSoundPlaying() {
+    return currentPhase != SoundPhase::Idle;
+}
+
 void setup() {
     setup_display();
     pinMode(AUDIO_PIN, OUTPUT);
     randomSeed(micros());
+
+    soundQueue = xQueueCreate(4, sizeof(SoundEffect));
+
+    xTaskCreatePinnedToCore(
+        audioTask,
+        "Audio",
+        AUDIO_TASK_STACK,
+        nullptr,
+        AUDIO_TASK_PRIORITY,
+        &audioTaskHandle,
+        0
+    );
 
     tft.fillScreen(ILI9341_BLACK);
     tft.setTextColor(ILI9341_WHITE);
     tft.setTextSize(2);
     tft.setCursor(50, 36);
     tft.println("Audio test");
-
-    Serial.println("Playing rising tone");
-    showStatus("Rising tone");
-    startSound(SoundEffect::RisingTone);
 }
 
 void loop() {
-    static bool explosionStarted = false;
-    static bool testCompleteShown = false;
-    processSound();
+    startSound(SoundEffect::RisingTone);
+    showStatus("Rising tone");
+    delay(2000);
 
-    if (!isSoundPlaying() && !explosionStarted) {
-        explosionStarted = true;
-        Serial.println("Playing explosion");
-        showStatus("Explosion");
-        startSound(SoundEffect::Explosion);
-    } else if (!isSoundPlaying() && explosionStarted && !testCompleteShown) {
-        testCompleteShown = true;
-        showStatus("Test complete");
-        Serial.println("Audio test complete");
+    startSound(SoundEffect::Explosion);
+    showStatus("Explosion");
+    delay(2000);
+
+    showStatus("Test complete");
+
+    for (;;) {
+        delay(100);
     }
-    delay(1);
 }
