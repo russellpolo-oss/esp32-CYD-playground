@@ -624,6 +624,10 @@ void updateCombatMessage() {
 void setup() {
     setup_display();
     setup_touch();
+    if (!cydStartup("Forward Battle", "1.0.0")) {
+        cydReturnToMenu();
+        return;
+    }
     game.screen = Screen::CharacterSelection;
     game.playerIndex = NO_CHARACTER;
     game.monsterIndex = NO_CHARACTER;

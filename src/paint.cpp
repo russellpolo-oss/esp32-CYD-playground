@@ -48,6 +48,10 @@ void drawPalette() {
 void setup() {
     setup_display();
     setup_touch();
+    if (!cydStartup("Paint", "1.0.0")) {
+        cydReturnToMenu();
+        return;
+    }
 
     tft.fillScreen(ILI9341_BLACK);
     drawPalette();

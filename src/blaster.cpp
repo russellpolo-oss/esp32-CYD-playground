@@ -439,6 +439,10 @@ void resetGame() {
 void setup() {
   setup_display();
   setup_touch();
+  if (!cydStartup("Blaster", "1.0.0")) {
+    cydReturnToMenu();
+    return;
+  }
   randomSeed(micros());
   pinMode(AUDIO_PIN, OUTPUT);
   tft.fillScreen(ILI9341_BLACK);

@@ -531,6 +531,10 @@ void handleTap() {
 void setup() {
     setup_display();
     setup_touch();
+    if (!cydStartup("Cannon", "1.0.0")) {
+        cydReturnToMenu();
+        return;
+    }
     randomSeed(micros());
     generateLayout();
     drawScene();

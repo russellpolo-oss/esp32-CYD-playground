@@ -3,6 +3,7 @@
 // ==========================================
 #include "defaults.h"
 #include "common.cpp"
+#include "common_touch.cpp"
 
 namespace {
 
@@ -47,6 +48,11 @@ void playExplosion() {
 
 void setup() {
     setup_display();
+    setup_touch();
+    if (!cydStartup("Audio Test", "1.0.0")) {
+        cydReturnToMenu();
+        return;
+    }
     pinMode(AUDIO_PIN, OUTPUT);
     randomSeed(micros());
 

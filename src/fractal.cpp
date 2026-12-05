@@ -1143,6 +1143,10 @@ bool updateTouch() {
 void setup() {
     setup_display();
     setup_touch();
+    if (!cydStartup("Mandelbrot", "1.0.0")) {
+        cydReturnToMenu();
+        return;
+    }
     Serial.printf("Fractal UI running on core %d\n", xPortGetCoreID());
     initializeCalculationQueues();
     beginImage();

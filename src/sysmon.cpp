@@ -4,6 +4,7 @@
 // ==========================================
 #include "defaults.h"
 #include "common.cpp"
+#include "common_touch.cpp"
 
 // ==========================================
 // Draw screen header
@@ -37,8 +38,12 @@ void drawHeader() {
 // ==========================================
 
 void setup() {
-
     setup_display();
+    setup_touch();
+    if (!cydStartup("System Monitor", "1.0.0")) {
+        cydReturnToMenu();
+        return;
+    }
 
     drawHeader();
 }

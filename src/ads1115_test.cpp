@@ -1,5 +1,6 @@
 #include "defaults.h"
 #include "common.cpp"
+#include "common_touch.cpp"
 
 #include <Wire.h>
 #include <Adafruit_ADS1X15.h>
@@ -27,6 +28,11 @@ void drawChannelValue(uint8_t channel, int16_t value) {
 
 void setup() {
     setup_display();
+    setup_touch();
+    if (!cydStartup("ADS1115 Test", "1.0.0")) {
+        cydReturnToMenu();
+        return;
+    }
 
     tft.fillScreen(ILI9341_BLACK);
     tft.setTextColor(ILI9341_WHITE);

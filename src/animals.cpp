@@ -9,6 +9,14 @@
 #include <stdint.h>
 #include <string.h>
 
+// CYD Application Package Information
+#define CYD_APP_NAME       "Stuffy Matching"
+#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_ICON       "art/stuffymatch.jpg"
+#define CYD_APP_ID "stuffy_matching"
+
+
+
 namespace {
 const bool SHOW_MENU = true;
 const uint8_t LEVEL_MENU_VALUES[] = {
@@ -966,6 +974,10 @@ void handleTouch() {
 void setup() {
     setup_display();
     setup_touch();
+    if (!cydStartup("Animal Demo", "1.0.0")) {
+        cydReturnToMenu();
+        return;
+    }
     if (SHOW_MENU) {
         createBoxLayout();
         drawLevelMenu();

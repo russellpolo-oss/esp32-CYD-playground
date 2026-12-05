@@ -3,6 +3,7 @@
 // ==========================================
 #include "defaults.h"
 #include "common.cpp"
+#include "common_touch.cpp"
 
 enum class SoundEffect : uint8_t {
     RisingTone,
@@ -123,6 +124,11 @@ bool isSoundPlaying() {
 
 void setup() {
     setup_display();
+    setup_touch();
+    if (!cydStartup("Audio Test 2", "1.0.0")) {
+        cydReturnToMenu();
+        return;
+    }
     pinMode(AUDIO_PIN, OUTPUT);
     randomSeed(micros());
 

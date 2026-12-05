@@ -64,6 +64,10 @@ void createMessageBox() {
 void setup() {
     setup_display();
     setup_touch();
+    if (!cydStartup("LVGL Test", "1.0.0")) {
+        cydReturnToMenu();
+        return;
+    }
 
     if (setup_lvgl()) {
         createMessageBox();

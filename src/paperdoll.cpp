@@ -7,6 +7,12 @@
 #include <algorithm>
 #include <stdint.h>
 
+// CYD Application Package Information
+#define CYD_APP_NAME       "Paper Doll"
+#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_ICON       "art/paperdoll.jpg"
+#define CYD_APP_ID "paperdoll"
+
 namespace {
 
 const int DISPLAY_WIDTH = 240;
@@ -507,6 +513,10 @@ void initPaperDoll() {
 void setup() {
     setup_display();
     setup_touch();
+    if (!cydStartup("Paper Doll", "1.0.0")) {
+        cydReturnToMenu();
+        return;
+    }
     initPaperDoll();
 }
 

@@ -1,5 +1,6 @@
 #include "defaults.h"
 #include "common.cpp"
+#include "common_touch.cpp"
 
 #include <Wire.h>
 #include <Adafruit_ADS1X15.h>
@@ -429,6 +430,11 @@ void resetGame() {
 /* ===== SETUP ===== */
 void setup() {
   setup_display();
+  setup_touch();
+  if (!cydStartup("Blaster ADS1115", "1.0.0")) {
+    cydReturnToMenu();
+    return;
+  }
   randomSeed(micros());
   pinMode(AUDIO_PIN, OUTPUT);
 

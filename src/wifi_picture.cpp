@@ -6,6 +6,7 @@
 
 #include "defaults.h"
 #include "common.cpp"
+#include "common_touch.cpp"
 #include "common_stats.cpp"
 #include "SECRETS.h"
 
@@ -409,6 +410,11 @@ void startWifi() {
 
 void setup() {
     setup_display();
+    setup_touch();
+    if (!cydStartup("WiFi Picture", "1.0.0")) {
+        cydReturnToMenu();
+        return;
+    }
     TJpgDec.setJpgScale(1);
     TJpgDec.setCallback(jpgOutput);
     prefetchQueue = xQueueCreate(1, sizeof(PrefetchResult));

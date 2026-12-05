@@ -787,6 +787,10 @@ void handleTouch() {
 void setup() {
     setup_display();
     setup_touch();
+    if (!cydStartup("SD Card Viewer", "1.0.0")) {
+        cydReturnToMenu();
+        return;
+    }
     lastStatsDump = millis();
     TJpgDec.setCallback(jpgOutput);
     gifDecoder.begin(LITTLE_ENDIAN_PIXELS);
