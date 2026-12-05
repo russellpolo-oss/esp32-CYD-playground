@@ -4,6 +4,9 @@
 #include <WiFi.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ILI9341.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <esp_system.h>
 #include "common.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -205,19 +208,36 @@ bool cydStartup(
 }
 
 void cydReturnToMenu() {
-    Serial.println(
-        "RETURN TO MENU unavailable: no configured factory application partition. "
-        "Halting safely without changing OTA metadata."
+    const esp_partition_t* factoryPartition = esp_partition_find_first(
+        ESP_PARTITION_TYPE_APP,
+        ESP_PARTITION_SUBTYPE_APP_FACTORY,
+        nullptr
     );
-
-    tft.fillScreen(ILI9341_BLACK);
-    drawCydStartupCenteredText("Menu unavailable", 72, 2, ILI9341_YELLOW);
-    drawCydStartupCenteredText("Factory app partition", 112, 1, ILI9341_WHITE);
-    drawCydStartupCenteredText("is not configured.", 128, 1, ILI9341_WHITE);
-    drawCydStartupCenteredText("Restart to run this app.", 160, 1, ILI9341_WHITE);
-
-    while (true) {
-        delay(1000);
+    if (factoryPartition == nullptr) {
+        Serial.println("RETURN TO MENU failed: factory application partition not found.");
+        tft.fillScreen(ILI9341_BLACK);
+        drawCydStartupCenteredText("Menu unavailable", 72, 2, ILI9341_YELLOW);
+        drawCydStartupCenteredText("Factory app partition", 112, 1, ILI9341_WHITE);
+        drawCydStartupCenteredText("is missing. Upload menu.", 128, 1, ILI9341_WHITE);
+        while (true) {
+            delay(1000);
+        }
     }
+
+    const esp_err_t result = esp_ota_set_boot_partition(factoryPartition);
+    if (result != ESP_OK) {
+        Serial.printf(
+            "RETURN TO MENU failed to select factory partition: %s\n",
+            esp_err_to_name(result)
+        );
+        tft.fillScreen(ILI9341_BLACK);
+        drawCydStartupCenteredText("Menu restart failed", 96, 2, ILI9341_RED);
+        while (true) {
+            delay(1000);
+        }
+    }
+
+    Serial.println("Returning to factory selector.");
+    esp_restart();
 }
 

@@ -5,6 +5,13 @@
 #include <Wire.h>
 #include <Adafruit_ADS1X15.h>
 
+// CYD Application Package Information
+#define CYD_APP_NAME       "blaster"
+#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_ICON       "art/unknown.jpg"
+#define CYD_APP_ID "blaster_ads1115"
+
+
 #define AUDIO_PIN 26
 #define MINY 28
 #define SHIPSIZE 10
@@ -431,7 +438,7 @@ void resetGame() {
 void setup() {
   setup_display();
   setup_touch();
-  if (!cydStartup("Blaster ADS1115", "1.0.0")) {
+  if (!cydStartup(CYD_APP_NAME, CYD_APP_VERSION)) {
     cydReturnToMenu();
     return;
   }

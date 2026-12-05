@@ -5,6 +5,14 @@
 #include <Wire.h>
 #include <Adafruit_ADS1X15.h>
 
+
+// CYD Application Package Information
+#define CYD_APP_NAME       "ADS1115 Test"
+#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_ICON       "art/unknown.jpg"
+#define CYD_APP_ID "ads1115_test"
+
+
 namespace {
 
 const uint8_t I2C_SDA_PIN = 27;
@@ -29,7 +37,7 @@ void drawChannelValue(uint8_t channel, int16_t value) {
 void setup() {
     setup_display();
     setup_touch();
-    if (!cydStartup("ADS1115 Test", "1.0.0")) {
+        if (!cydStartup(CYD_APP_NAME, CYD_APP_VERSION)) {
         cydReturnToMenu();
         return;
     }

@@ -513,7 +513,7 @@ void initPaperDoll() {
 void setup() {
     setup_display();
     setup_touch();
-    if (!cydStartup("Paper Doll", "1.0.0")) {
+    if (!cydStartup(CYD_APP_NAME, CYD_APP_VERSION)) {
         cydReturnToMenu();
         return;
     }

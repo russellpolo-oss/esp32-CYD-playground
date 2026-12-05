@@ -5,6 +5,14 @@
 #include <math.h>
 #include <stdint.h>
 
+// CYD Application Package Information
+#define CYD_APP_NAME       "Cannon"
+#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_ICON       "art/unknown.jpg"
+#define CYD_APP_ID "cannon"
+
+
+
 namespace {
 
 const int GROUND_Y = 184;
@@ -531,7 +539,7 @@ void handleTap() {
 void setup() {
     setup_display();
     setup_touch();
-    if (!cydStartup("Cannon", "1.0.0")) {
+    if (!cydStartup(CYD_APP_NAME, CYD_APP_VERSION)) {
         cydReturnToMenu();
         return;
     }

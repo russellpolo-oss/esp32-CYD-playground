@@ -10,6 +10,13 @@
 #include <stdio.h>
 #include <string.h>
 
+// CYD Application Package Information
+#define CYD_APP_NAME       "Fighter Wizard Thief"
+#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_ICON       "art/unknown.jpg"
+#define CYD_APP_ID "fwd_battle"
+
+
 namespace {
 
 const uint8_t NO_CHARACTER = 0xFF;
@@ -624,7 +631,7 @@ void updateCombatMessage() {
 void setup() {
     setup_display();
     setup_touch();
-    if (!cydStartup("Forward Battle", "1.0.0")) {
+    if (!cydStartup(CYD_APP_NAME, CYD_APP_VERSION)) {
         cydReturnToMenu();
         return;
     }

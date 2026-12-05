@@ -974,7 +974,7 @@ void handleTouch() {
 void setup() {
     setup_display();
     setup_touch();
-    if (!cydStartup("Animal Demo", "1.0.0")) {
+        if (!cydStartup(CYD_APP_NAME, CYD_APP_VERSION)) {
         cydReturnToMenu();
         return;
     }

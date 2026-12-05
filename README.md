@@ -40,3 +40,26 @@ DEPLOY/
         paperdoll.bin
         paperdoll.bmp
 ```
+
+## Factory selector upload
+
+Build and upload the selector with the `menu` environment:
+
+```text
+pio run -e menu
+pio run -e menu -t upload
+```
+
+After a successful `menu` upload, the upload hook explicitly writes the built
+partition table and clears its OTA boot-metadata region. The ESP32 bootloader
+then starts the factory selector on the next reset. Other PlatformIO
+environments are unchanged.
+
+If needed, perform that final partition-table and boot-metadata step manually
+after uploading the menu firmware:
+
+```text
+python scripts/set_factory_boot.py --port COM5
+```
+
+Replace `COM5` with the device's serial port.

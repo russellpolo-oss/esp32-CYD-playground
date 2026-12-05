@@ -5,6 +5,15 @@
 #include "common.cpp"
 #include "common_touch.cpp"
 
+// CYD Application Package Information
+#define CYD_APP_NAME       "audio"
+#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_ICON       "art/unknown.jpg"
+#define CYD_APP_ID "audio_test_2"
+
+
+
+
 enum class SoundEffect : uint8_t {
     RisingTone,
     Explosion
@@ -125,7 +134,7 @@ bool isSoundPlaying() {
 void setup() {
     setup_display();
     setup_touch();
-    if (!cydStartup("Audio Test 2", "1.0.0")) {
+        if (!cydStartup(CYD_APP_NAME, CYD_APP_VERSION)) {
         cydReturnToMenu();
         return;
     }

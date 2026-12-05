@@ -10,6 +10,14 @@
 #include <freertos/queue.h>
 #include <freertos/task.h>
 
+// CYD Application Package Information
+#define CYD_APP_NAME       "Fractal"
+#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_ICON       "art/unknown.jpg"
+#define CYD_APP_ID "fractal"
+
+
+
 namespace {
 
 const uint16_t ITERATION_INCREMENT = 256;
@@ -1143,7 +1151,7 @@ bool updateTouch() {
 void setup() {
     setup_display();
     setup_touch();
-    if (!cydStartup("Mandelbrot", "1.0.0")) {
+    if (!cydStartup(CYD_APP_NAME, CYD_APP_VERSION)) {
         cydReturnToMenu();
         return;
     }
