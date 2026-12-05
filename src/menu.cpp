@@ -44,6 +44,7 @@ struct SelectorApp {
 
 SelectorApp selectorApps[SELECTOR_MAX_APPS];
 char selectorInstalledAppId[32] = {};
+char selectorInstalledAppName[64] = {};
 char selectorInstalledAppVersion[24] = {};
 char selectorInstalledAppSha256[65] = {};
 uint32_t selectorInstalledAppSize = 0;
@@ -53,7 +54,10 @@ int selectorPage = 0;
 int selectorSelectedApp = -1;
 bool selectorTouchWasDown = false;
 bool selectorInstalledAppValid = false;
+bool selectorInstallInProgress = false;
+bool selectorShowInstallComplete = false;
 char selectorStatus[80] = "Select an application to install.";
+char selectorFooterDetail[80] = {};
 
 bool selectorSelectSdBus() {
     SPI.end();
@@ -71,7 +75,43 @@ bool selectorSelectTouchBus() {
 }
 
 void selectorSetStatus(const char* message) {
+    selectorShowInstallComplete = false;
+    selectorFooterDetail[0] = '\0';
     snprintf(selectorStatus, sizeof(selectorStatus), "%s", message);
+}
+
+void selectorDrawFittedText(
+    const char* text,
+    int x,
+    int y,
+    int maxWidth,
+    uint8_t textSize
+) {
+    const size_t maxCharacters =
+        static_cast<size_t>(maxWidth / (6 * textSize));
+    const size_t length = strlen(text);
+    tft.setTextSize(textSize);
+    tft.setCursor(x, y);
+    if (length <= maxCharacters) {
+        tft.print(text);
+        return;
+    }
+
+    char fitted[96];
+    if (maxCharacters <= 3) {
+        const size_t copied = maxCharacters < sizeof(fitted) - 1
+            ? maxCharacters
+            : sizeof(fitted) - 1;
+        memcpy(fitted, text, copied);
+        fitted[copied] = '\0';
+    } else {
+        const size_t copied = maxCharacters - 3 < sizeof(fitted) - 4
+            ? maxCharacters - 3
+            : sizeof(fitted) - 4;
+        memcpy(fitted, text, copied);
+        memcpy(fitted + copied, "...", 4);
+    }
+    tft.print(fitted);
 }
 
 bool selectorHasJsonExtension(const char* filename) {
@@ -333,6 +373,7 @@ bool selectorVerifyInstalledImage() {
 bool selectorLoadInstalledApplication() {
     selectorInstalledAppValid = false;
     selectorInstalledAppId[0] = '\0';
+    selectorInstalledAppName[0] = '\0';
     selectorInstalledAppVersion[0] = '\0';
     selectorInstalledAppSha256[0] = '\0';
     selectorInstalledAppSize = 0;
@@ -351,9 +392,16 @@ bool selectorLoadInstalledApplication() {
         return false;
     }
 
+    const bool hasAppName = preferences.isKey("app_name");
     const size_t idLength = preferences.getString(
         "app_id", selectorInstalledAppId, sizeof(selectorInstalledAppId)
     );
+    const size_t nameLength = hasAppName
+        ? preferences.getString(
+              "app_name", selectorInstalledAppName,
+              sizeof(selectorInstalledAppName)
+          )
+        : 0;
     const size_t versionLength = preferences.getString(
         "app_ver", selectorInstalledAppVersion, sizeof(selectorInstalledAppVersion)
     );
@@ -368,15 +416,24 @@ bool selectorLoadInstalledApplication() {
         !selectorIsSha256(selectorInstalledAppSha256) ||
         selectorInstalledAppSize == 0) {
         selectorInstalledAppId[0] = '\0';
+        selectorInstalledAppName[0] = '\0';
         selectorInstalledAppVersion[0] = '\0';
         selectorInstalledAppSha256[0] = '\0';
         selectorInstalledAppSize = 0;
         Serial.println("No complete installed-app record found.");
         return false;
     }
+    if (!hasAppName || nameLength <= 1 ||
+        nameLength >= sizeof(selectorInstalledAppName)) {
+        snprintf(
+            selectorInstalledAppName, sizeof(selectorInstalledAppName), "%s",
+            selectorInstalledAppId
+        );
+    }
 
     if (!selectorVerifyInstalledImage()) {
         selectorInstalledAppId[0] = '\0';
+        selectorInstalledAppName[0] = '\0';
         selectorInstalledAppVersion[0] = '\0';
         selectorInstalledAppSha256[0] = '\0';
         selectorInstalledAppSize = 0;
@@ -407,6 +464,7 @@ bool selectorSaveInstalledApplication(const SelectorApp& app) {
 
     const bool saved =
         preferences.putString("app_id", app.id) > 0 &&
+        preferences.putString("app_name", app.name) > 0 &&
         preferences.putString("app_ver", app.version) > 0 &&
         preferences.putString("app_sha", app.sha256) > 0 &&
         preferences.putUInt("app_size", app.imageSize) > 0 &&
@@ -420,13 +478,6 @@ bool selectorAppMatchesInstalled(const SelectorApp& app) {
            strcmp(app.id, selectorInstalledAppId) == 0 &&
            app.imageSize == selectorInstalledAppSize &&
            selectorSha256Equal(app.sha256, selectorInstalledAppSha256);
-}
-
-bool selectorCanInstall() {
-    const esp_partition_t* target = selectorOtaPartition();
-    const esp_partition_t* running = esp_ota_get_running_partition();
-    return target != nullptr &&
-           (running == nullptr || running->address != target->address);
 }
 
 uint32_t selectorReadLe32(const uint8_t* data) {
@@ -530,109 +581,262 @@ void selectorDrawButton(const char* label, int x, int width, uint16_t color) {
     tft.print(label);
 }
 
-void selectorDrawMenu() {
+void selectorDrawStaticScreen() {
     tft.fillScreen(ILI9341_BLACK);
     tft.setTextWrap(false);
     tft.setTextColor(ILI9341_CYAN);
     tft.setTextSize(2);
     tft.setCursor(4, 3);
     tft.print("CYD APP SELECTOR");
+    tft.drawFastHLine(4, 36, SCREEN_WIDTH - 8, ILI9341_DARKGREY);
+    tft.drawFastHLine(
+        4,
+        SELECTOR_LIST_TOP + SELECTOR_ROWS_PER_PAGE * SELECTOR_ROW_HEIGHT,
+        SCREEN_WIDTH - 8,
+        ILI9341_DARKGREY
+    );
+}
 
+void selectorDrawInstalledStatus() {
+    tft.fillRect(4, 21, SCREEN_WIDTH - 8, 14, ILI9341_BLACK);
     tft.setTextColor(ILI9341_YELLOW);
     tft.setTextSize(1);
-    tft.setCursor(4, 23);
     if (selectorInstalledAppValid) {
-        tft.printf("Installed: %s", selectorInstalledAppId);
+        char installedText[112];
+        snprintf(
+            installedText, sizeof(installedText), "Installed: %s v%s",
+            selectorInstalledAppName, selectorInstalledAppVersion
+        );
+        selectorDrawFittedText(installedText, 4, 23, SCREEN_WIDTH - 8, 1);
     } else {
+        tft.setCursor(4, 23);
         tft.print("Installed: none");
     }
-    tft.drawFastHLine(4, 36, SCREEN_WIDTH - 8, ILI9341_DARKGREY);
+}
 
-    const int pageCount =
-        (selectorAppCount + SELECTOR_ROWS_PER_PAGE - 1) / SELECTOR_ROWS_PER_PAGE;
+void selectorDrawAppRow(int index) {
+    const int firstIndex = selectorPage * SELECTOR_ROWS_PER_PAGE;
+    const int row = index - firstIndex;
+    if (row < 0 || row >= SELECTOR_ROWS_PER_PAGE || index >= selectorAppCount) {
+        return;
+    }
+
+    const SelectorApp& app = selectorApps[index];
+    const int y = SELECTOR_LIST_TOP + row * SELECTOR_ROW_HEIGHT;
+    const bool selected = index == selectorSelectedApp;
+    const bool installed = selectorAppMatchesInstalled(app);
+    const uint16_t background = selected ? ILI9341_DARKCYAN : ILI9341_DARKGREY;
+    const int textWidth = installed ? 192 : 256;
+    tft.fillRoundRect(4, y, SCREEN_WIDTH - 8, 42, 4, background);
+    tft.drawRoundRect(
+        4, y, SCREEN_WIDTH - 8, 42, 4,
+        selected ? ILI9341_YELLOW : ILI9341_DARKGREY
+    );
+    selectorDrawIcon(app.iconPath, 8, y + 1);
+
+    tft.setTextColor(ILI9341_WHITE);
+    const uint8_t nameSize = strlen(app.name) <= static_cast<size_t>(textWidth / 12)
+        ? 2
+        : 1;
+    selectorDrawFittedText(app.name, 56, y + 5, textWidth, nameSize);
+
+    char details[64];
+    snprintf(details, sizeof(details), "v%s  [%s]", app.version, app.id);
+    tft.setTextColor(ILI9341_CYAN);
+    selectorDrawFittedText(details, 56, y + 26, textWidth, 1);
+
+    if (installed) {
+        tft.fillRoundRect(252, y + 12, 60, 18, 3, ILI9341_GREEN);
+        tft.drawRoundRect(252, y + 12, 60, 18, 3, ILI9341_WHITE);
+        tft.setTextSize(1);
+        tft.setTextColor(ILI9341_BLACK);
+        tft.setCursor(255, y + 17);
+        tft.print("INSTALLED");
+    }
+}
+
+void selectorDrawAppList() {
+    const int listHeight = SELECTOR_ROWS_PER_PAGE * SELECTOR_ROW_HEIGHT;
+    tft.fillRect(4, SELECTOR_LIST_TOP, SCREEN_WIDTH - 8, listHeight, ILI9341_BLACK);
     for (uint8_t row = 0; row < SELECTOR_ROWS_PER_PAGE; ++row) {
         const int index = selectorPage * SELECTOR_ROWS_PER_PAGE + row;
-        const int y = SELECTOR_LIST_TOP + row * SELECTOR_ROW_HEIGHT;
         if (index >= selectorAppCount) {
             break;
         }
+        selectorDrawAppRow(index);
+    }
+}
 
-        const bool selected = index == selectorSelectedApp;
-        const uint16_t background = selected ? ILI9341_DARKCYAN : ILI9341_DARKGREY;
-        tft.fillRoundRect(4, y, SCREEN_WIDTH - 8, 42, 4, background);
-        tft.drawRoundRect(
-            4, y, SCREEN_WIDTH - 8, 42, 4,
-            selected ? ILI9341_YELLOW : ILI9341_DARKGREY
-        );
-        selectorDrawIcon(selectorApps[index].iconPath, 8, y + 1);
+void selectorDrawButtons() {
+    selectorDrawButton("PREV", 4, 52, ILI9341_BLUE);
+    selectorDrawButton("NEXT", 62, 52, ILI9341_BLUE);
+    selectorDrawButton("INSTALL", 120, 92, ILI9341_BLUE);
+    selectorDrawButton("LAUNCH", 218, 98, ILI9341_GREEN);
+}
 
+void selectorDrawFooter() {
+    tft.fillRect(0, 211, SCREEN_WIDTH, SCREEN_HEIGHT - 211, ILI9341_BLACK);
+    tft.setTextSize(1);
+    if (selectorShowInstallComplete) {
+        tft.setTextColor(ILI9341_GREEN);
+        selectorDrawFittedText("INSTALLATION COMPLETE", 4, 212, SCREEN_WIDTH - 8, 1);
         tft.setTextColor(ILI9341_WHITE);
-        tft.setTextSize(strlen(selectorApps[index].name) > 24 ? 1 : 2);
-        tft.setCursor(56, y + 5);
-        tft.print(selectorApps[index].name);
-        tft.setTextSize(1);
-        tft.setTextColor(ILI9341_CYAN);
-        tft.setCursor(56, y + 26);
-        tft.printf("v%s  [%s]", selectorApps[index].version, selectorApps[index].id);
+        selectorDrawFittedText(
+            selectorFooterDetail, 4, 224, SCREEN_WIDTH - 8, 1
+        );
+        return;
     }
 
-    const uint16_t inactiveColor = ILI9341_DARKGREY;
-    selectorDrawButton("PREV", 4, 52, selectorPage > 0 ? ILI9341_BLUE : inactiveColor);
-    selectorDrawButton(
-        "NEXT", 62, 52,
-        selectorPage + 1 < pageCount ? ILI9341_BLUE : inactiveColor
-    );
-    selectorDrawButton(
-        "INSTALL", 120, 92,
-        selectorSelectedApp >= 0 && selectorCanInstall()
-            ? ILI9341_BLUE
-            : inactiveColor
-    );
-    selectorDrawButton(
-        "LAUNCH", 218, 98,
-        selectorSelectedApp >= 0 &&
-                selectorAppMatchesInstalled(selectorApps[selectorSelectedApp])
-            ? ILI9341_GREEN
-            : inactiveColor
-    );
+    tft.setTextColor(ILI9341_WHITE);
+    if (selectorAppCount == 0) {
+        selectorDrawFittedText(selectorStatus, 4, 218, SCREEN_WIDTH - 8, 1);
+        return;
+    }
 
-    tft.fillRect(0, 211, SCREEN_WIDTH, 25, ILI9341_BLACK);
+    const int pageCount =
+        (selectorAppCount + SELECTOR_ROWS_PER_PAGE - 1) / SELECTOR_ROWS_PER_PAGE;
+    selectorDrawFittedText(selectorStatus, 4, 218, 250, 1);
+    tft.setCursor(258, 218);
+    tft.printf("Page %d/%d", selectorPage + 1, pageCount);
+}
+
+void selectorDrawMenu() {
+    selectorDrawStaticScreen();
+    selectorDrawInstalledStatus();
+    selectorDrawAppList();
+    selectorDrawButtons();
+    selectorDrawFooter();
+}
+
+void selectorDrawInstallProgress(uint32_t completed, uint32_t total) {
+    const int barX = 8;
+    const int barY = 195;
+    const int barWidth = SCREEN_WIDTH - 16;
+    const int barHeight = 14;
+    const uint32_t percent = total == 0
+        ? 0
+        : static_cast<uint32_t>(
+              (static_cast<uint64_t>(completed) * 100) / total
+          );
+    const uint32_t boundedPercent = percent > 100 ? 100 : percent;
+    const int fillWidth =
+        (barWidth - 2) * static_cast<int>(boundedPercent) / 100;
+
+    tft.fillRect(barX + 1, barY + 1, barWidth - 2, barHeight - 2, ILI9341_DARKGREY);
+    if (fillWidth > 0) {
+        tft.fillRect(
+            barX + 1, barY + 1, fillWidth, barHeight - 2, ILI9341_GREEN
+        );
+    }
+    tft.drawRect(barX, barY, barWidth, barHeight, ILI9341_WHITE);
+
+    tft.fillRect(8, 214, SCREEN_WIDTH - 16, 16, ILI9341_BLACK);
     tft.setTextSize(1);
     tft.setTextColor(ILI9341_WHITE);
-    tft.setCursor(4, 218);
-    if (selectorAppCount == 0) {
-        tft.print(selectorStatus);
+    tft.setCursor(8, 218);
+    tft.printf(
+        "%lu%%  %lu / %lu bytes",
+        static_cast<unsigned long>(boundedPercent),
+        static_cast<unsigned long>(completed),
+        static_cast<unsigned long>(total)
+    );
+}
+
+void selectorStartInstallFeedback(const SelectorApp& app) {
+    selectorInstallInProgress = true;
+    selectorShowInstallComplete = false;
+    tft.fillRect(
+        0,
+        SELECTOR_FOOTER_TOP,
+        SCREEN_WIDTH,
+        SCREEN_HEIGHT - SELECTOR_FOOTER_TOP,
+        ILI9341_BLACK
+    );
+    tft.drawRoundRect(4, 176, SCREEN_WIDTH - 8, 60, 5, ILI9341_DARKGREY);
+    char title[64];
+    snprintf(title, sizeof(title), "INSTALLING: %.40s", app.name);
+    tft.setTextColor(ILI9341_YELLOW);
+    selectorDrawFittedText(title, 8, 180, SCREEN_WIDTH - 16, 1);
+    selectorDrawInstallProgress(0, app.imageSize);
+}
+
+void selectorFinishInstallFeedback(
+    bool success,
+    const SelectorApp& app,
+    int appIndex,
+    int previousInstalledIndex,
+    const char* message = nullptr
+) {
+    selectorInstallInProgress = false;
+    if (success && message == nullptr) {
+        selectorSetStatus("INSTALLATION COMPLETE");
+        selectorShowInstallComplete = true;
+        snprintf(
+            selectorFooterDetail, sizeof(selectorFooterDetail),
+            "%.58s is ready to launch.", app.name
+        );
     } else {
-        tft.printf("%s  Page %d/%d", selectorStatus, selectorPage + 1, pageCount);
+        selectorSetStatus(message != nullptr ? message : "Installation failed.");
     }
+
+    tft.fillRect(
+        0,
+        SELECTOR_FOOTER_TOP,
+        SCREEN_WIDTH,
+        211 - SELECTOR_FOOTER_TOP,
+        ILI9341_BLACK
+    );
+    selectorDrawButtons();
+    selectorDrawInstalledStatus();
+    if (previousInstalledIndex != appIndex) {
+        selectorDrawAppRow(previousInstalledIndex);
+    }
+    selectorDrawAppRow(appIndex);
+    selectorDrawFooter();
 }
 
 void selectorInstallSelectedApplication() {
     if (selectorSelectedApp < 0) {
         selectorSetStatus("Select an application first.");
-        selectorDrawMenu();
+        selectorDrawFooter();
         return;
     }
 
+    const int selectedIndex = selectorSelectedApp;
     const SelectorApp selectedApp = selectorApps[selectorSelectedApp];
+    int previousInstalledIndex = -1;
+    for (uint8_t index = 0; index < selectorAppCount; ++index) {
+        if (selectorAppMatchesInstalled(selectorApps[index])) {
+            previousInstalledIndex = index;
+            break;
+        }
+    }
+    selectorStartInstallFeedback(selectedApp);
+
     const esp_partition_t* target = selectorOtaPartition();
     const esp_partition_t* running = esp_ota_get_running_partition();
     if (target == nullptr) {
-        selectorSetStatus("Install failed: OTA0 partition is missing.");
-        selectorDrawMenu();
+        selectorFinishInstallFeedback(
+            false, selectedApp, selectedIndex, previousInstalledIndex,
+            "Install failed: OTA0 partition is missing."
+        );
         return;
     }
     if (running != nullptr && running->address == target->address) {
-        selectorSetStatus("Reboot to the selector before installing.");
-        selectorDrawMenu();
+        selectorFinishInstallFeedback(
+            false, selectedApp, selectedIndex, previousInstalledIndex,
+            "Reboot to the selector before installing."
+        );
         return;
     }
-    selectorSetStatus("Installing selected application...");
-    selectorDrawMenu();
     if (!selectorSelectSdBus()) {
-        selectorSetStatus("Install failed: could not select SD card SPI.");
-        selectorSelectTouchBus();
-        selectorDrawMenu();
+        const bool touchRestored = selectorSelectTouchBus();
+        selectorFinishInstallFeedback(
+            false, selectedApp, selectedIndex, previousInstalledIndex,
+            touchRestored
+                ? "Install failed: could not select SD card SPI."
+                : "Install failed: SD and touch SPI unavailable."
+        );
         return;
     }
 
@@ -711,6 +915,7 @@ void selectorInstallSelectedApplication() {
         otaHandleOpen = true;
 
         uint32_t nextProgressReport = 256 * 1024;
+        uint32_t lastDisplayedPercent = 0;
         while (copiedBytes < manifestApp.imageSize) {
             const uint32_t remaining = manifestApp.imageSize - copiedBytes;
             const size_t chunkSize =
@@ -736,6 +941,15 @@ void selectorInstallSelectedApplication() {
                 break;
             }
             copiedBytes += static_cast<uint32_t>(bytesRead);
+            const uint32_t progressPercent = static_cast<uint32_t>(
+                (static_cast<uint64_t>(copiedBytes) * 100) /
+                manifestApp.imageSize
+            );
+            if (progressPercent >= lastDisplayedPercent + 2 ||
+                copiedBytes == manifestApp.imageSize) {
+                selectorDrawInstallProgress(copiedBytes, manifestApp.imageSize);
+                lastDisplayedPercent = progressPercent;
+            }
             if (copiedBytes >= nextProgressReport ||
                 copiedBytes == manifestApp.imageSize) {
                 Serial.printf(
@@ -790,6 +1004,10 @@ void selectorInstallSelectedApplication() {
             manifestApp.id
         );
         snprintf(
+            selectorInstalledAppName, sizeof(selectorInstalledAppName), "%s",
+            manifestApp.name
+        );
+        snprintf(
             selectorInstalledAppVersion, sizeof(selectorInstalledAppVersion), "%s",
             manifestApp.version
         );
@@ -816,33 +1034,36 @@ void selectorInstallSelectedApplication() {
         imageFile.close();
     }
 
-    if (success) {
-        snprintf(
-            selectorStatus, sizeof(selectorStatus), "Installed %s. Select it to launch.",
-            selectorInstalledAppId
-        );
-    } else {
-        selectorSetStatus(failureMessage);
+    if (!success) {
         Serial.println(failureMessage);
     }
-    if (!selectorSelectTouchBus()) {
-        selectorSetStatus("Install finished, but touch SPI could not be restored.");
+    const bool touchRestored = selectorSelectTouchBus();
+    if (!touchRestored) {
         Serial.println("ERROR: Could not restore touchscreen SPI bus after install");
     }
-    selectorDrawMenu();
+    const char* finalMessage = success ? nullptr : failureMessage;
+    if (!touchRestored) {
+        finalMessage = success
+            ? "Install complete; touch SPI restore failed."
+            : "Install failed; touch SPI restore failed.";
+    }
+    selectorFinishInstallFeedback(
+        success, selectedApp, selectedIndex, previousInstalledIndex,
+        finalMessage
+    );
 }
 
 void selectorLaunchSelectedApplication() {
     if (selectorSelectedApp < 0) {
         selectorSetStatus("Select an application first.");
-        selectorDrawMenu();
+        selectorDrawFooter();
         return;
     }
 
     const SelectorApp& app = selectorApps[selectorSelectedApp];
     if (!selectorAppMatchesInstalled(app)) {
         selectorSetStatus("Install the selected application before launching.");
-        selectorDrawMenu();
+        selectorDrawFooter();
         return;
     }
 
@@ -850,7 +1071,9 @@ void selectorLaunchSelectedApplication() {
     if (target == nullptr || !selectorVerifyInstalledImage()) {
         selectorInstalledAppValid = false;
         selectorSetStatus("Launch blocked: installed OTA0 image failed verification.");
-        selectorDrawMenu();
+        selectorDrawInstalledStatus();
+        selectorDrawAppRow(selectorSelectedApp);
+        selectorDrawFooter();
         return;
     }
 
@@ -861,29 +1084,40 @@ void selectorLaunchSelectedApplication() {
             esp_err_to_name(bootResult)
         );
         selectorSetStatus("Launch failed: could not select OTA0 for boot.");
-        selectorDrawMenu();
+        selectorDrawFooter();
         return;
     }
 
     Serial.printf("Launching installed application: %s\n", app.id);
-    tft.fillRect(0, 211, SCREEN_WIDTH, 25, ILI9341_BLACK);
-    tft.setTextSize(1);
-    tft.setTextColor(ILI9341_GREEN);
-    tft.setCursor(4, 218);
-    tft.print("Launching application...");
+    selectorSetStatus("Launching application...");
+    selectorDrawFooter();
     delay(150);
     esp_restart();
 }
 
 void selectorHandleTouch(int x, int y) {
+    if (selectorInstallInProgress) {
+        return;
+    }
+
     if (y >= SELECTOR_LIST_TOP &&
         y < SELECTOR_LIST_TOP + SELECTOR_ROWS_PER_PAGE * SELECTOR_ROW_HEIGHT) {
         const int row = (y - SELECTOR_LIST_TOP) / SELECTOR_ROW_HEIGHT;
         const int index = selectorPage * SELECTOR_ROWS_PER_PAGE + row;
         if (index < selectorAppCount) {
+            const int previousSelection = selectorSelectedApp;
+            if (previousSelection == index) {
+                return;
+            }
             selectorSelectedApp = index;
+            if (previousSelection >= selectorPage * SELECTOR_ROWS_PER_PAGE &&
+                previousSelection <
+                    (selectorPage + 1) * SELECTOR_ROWS_PER_PAGE) {
+                selectorDrawAppRow(previousSelection);
+            }
+            selectorDrawAppRow(selectorSelectedApp);
             selectorSetStatus("Application selected.");
-            selectorDrawMenu();
+            selectorDrawFooter();
         }
         return;
     }
@@ -896,13 +1130,15 @@ void selectorHandleTouch(int x, int y) {
         --selectorPage;
         selectorSelectedApp = -1;
         selectorSetStatus("Choose an application.");
-        selectorDrawMenu();
+        selectorDrawAppList();
+        selectorDrawFooter();
     } else if (x >= 62 && x < 114 &&
                (selectorPage + 1) * SELECTOR_ROWS_PER_PAGE < selectorAppCount) {
         ++selectorPage;
         selectorSelectedApp = -1;
         selectorSetStatus("Choose an application.");
-        selectorDrawMenu();
+        selectorDrawAppList();
+        selectorDrawFooter();
     } else if (x >= 120 && x < 212) {
         selectorInstallSelectedApplication();
     } else if (x >= 218 && x < 316) {
@@ -914,23 +1150,22 @@ void selectorSetup() {
     setup_display();
     setup_touch();
 
-    tft.fillScreen(ILI9341_BLACK);
-    tft.setTextColor(ILI9341_WHITE);
-    tft.setTextSize(2);
-    tft.setCursor(8, 8);
-    tft.println("CYD App Selector");
-    tft.setTextSize(1);
-    tft.setCursor(8, 40);
-    tft.println("Initializing SD card...");
+    selectorSetStatus("Initializing SD card...");
+    selectorDrawMenu();
+    selectorSetStatus("Checking installed app...");
+    selectorDrawFooter();
 
     Serial.println("Initializing selector SD card");
     selectorLoadInstalledApplication();
+    selectorDrawInstalledStatus();
+    selectorSetStatus("Initializing SD card...");
+    selectorDrawFooter();
     if (!selectorSelectSdBus() || !SD.begin(SELECTOR_SD_CS, SPI) ||
         SD.cardType() == CARD_NONE) {
         selectorSetStatus("SD card unavailable. Check card and contacts.");
         Serial.println("ERROR: SD card initialization failed or no card detected");
         selectorSelectTouchBus();
-        selectorDrawMenu();
+        selectorDrawFooter();
         return;
     }
 
@@ -939,10 +1174,17 @@ void selectorSetup() {
         selectorSetStatus("Could not restore touchscreen SPI bus.");
         Serial.println("ERROR: Could not restore touchscreen SPI bus");
     }
-    selectorDrawMenu();
+    selectorDrawInstalledStatus();
+    selectorDrawAppList();
+    selectorDrawFooter();
 }
 
 void selectorLoop() {
+    if (selectorInstallInProgress) {
+        delay(10);
+        return;
+    }
+
     const bool touched = ts.touched();
     if (!touched) {
         selectorTouchWasDown = false;
