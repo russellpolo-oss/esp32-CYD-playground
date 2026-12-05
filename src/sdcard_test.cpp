@@ -16,6 +16,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+
+// CYD Application Package Information
+#define CYD_APP_NAME       "sdcard_test"
+#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_ICON       "art/unknown.jpg"
+#define CYD_APP_ID         "sdcard_test"
+
 namespace {
 
 const int SD_CARD_CS = 5;
@@ -37,6 +44,15 @@ struct VisibleEntry {
     bool isImage;
     int xStart;
     int xEnd;
+};
+
+struct BmpInfo {
+    uint32_t pixelOffset;
+    uint32_t rowStride;
+    uint32_t width;
+    uint32_t height;
+    uint8_t bytesPerPixel;
+    bool topDown;
 };
 
 PNG pngDecoder;
@@ -75,6 +91,8 @@ char gifPath[SD_PATH_CAPACITY];
 uint16_t *gifCanvasBuffer = nullptr;
 VisibleEntry visibleEntries[LIST_MAX_ROWS];
 uint16_t pngLineBuffer[SCREEN_WIDTH];
+uint8_t bmpRowBuffer[SCREEN_WIDTH * 4];
+uint16_t bmpLineBuffer[SCREEN_WIDTH];
 
 bool selectSdBus() {
     SPI.end();
@@ -101,6 +119,70 @@ bool hasExtension(const char *filename, const char *extension) {
         }
     }
     return true;
+}
+
+uint16_t readLe16(const uint8_t *data) {
+    return static_cast<uint16_t>(data[0]) |
+        (static_cast<uint16_t>(data[1]) << 8);
+}
+
+uint32_t readLe32(const uint8_t *data) {
+    return static_cast<uint32_t>(data[0]) |
+        (static_cast<uint32_t>(data[1]) << 8) |
+        (static_cast<uint32_t>(data[2]) << 16) |
+        (static_cast<uint32_t>(data[3]) << 24);
+}
+
+bool readBmpInfo(File &file, BmpInfo &info) {
+    uint8_t header[54];
+    if (!file || file.size() < sizeof(header) || !file.seek(0) ||
+        file.read(header, sizeof(header)) != sizeof(header)) {
+        return false;
+    }
+
+    const uint32_t dibHeaderSize = readLe32(header + 14);
+    const uint32_t pixelOffset = readLe32(header + 10);
+    const int32_t width = static_cast<int32_t>(readLe32(header + 18));
+    const int32_t signedHeight = static_cast<int32_t>(readLe32(header + 22));
+    const uint16_t planes = readLe16(header + 26);
+    const uint16_t bitsPerPixel = readLe16(header + 28);
+    const uint32_t compression = readLe32(header + 30);
+    if (header[0] != 'B' || header[1] != 'M' ||
+        dibHeaderSize < 40 ||
+        static_cast<uint64_t>(pixelOffset) < 14ULL + dibHeaderSize ||
+        width <= 0 || signedHeight == 0 || signedHeight == INT32_MIN ||
+        planes != 1 || (bitsPerPixel != 24 && bitsPerPixel != 32) ||
+        compression != 0) {
+        return false;
+    }
+
+    info.width = static_cast<uint32_t>(width);
+    info.height = static_cast<uint32_t>(
+        signedHeight < 0 ? -signedHeight : signedHeight
+    );
+    info.bytesPerPixel = static_cast<uint8_t>(bitsPerPixel / 8);
+    info.topDown = signedHeight < 0;
+    info.pixelOffset = pixelOffset;
+
+    const uint64_t unpaddedRowBytes =
+        static_cast<uint64_t>(info.width) * info.bytesPerPixel;
+    const uint64_t rowStride = (unpaddedRowBytes + 3) & ~3ULL;
+    const uint64_t pixelDataEnd =
+        static_cast<uint64_t>(pixelOffset) + rowStride * info.height;
+    if (rowStride > UINT32_MAX || pixelDataEnd > file.size()) {
+        return false;
+    }
+    info.rowStride = static_cast<uint32_t>(rowStride);
+    return true;
+}
+
+bool isViewableImageFile(const char *filename, File &file) {
+    if (hasExtension(filename, ".jpg") || hasExtension(filename, ".jpeg") ||
+        hasExtension(filename, ".png") || hasExtension(filename, ".gif")) {
+        return true;
+    }
+    BmpInfo info;
+    return hasExtension(filename, ".bmp") && readBmpInfo(file, info);
 }
 
 bool makeEntryPath(const char *parentPath, const char *name,
@@ -458,6 +540,76 @@ void displayGif(const char *path) {
     Serial.println(path);
 }
 
+void displayBmp(const char *path) {
+    File bmp = SD.open(path, FILE_READ);
+    if (!bmp) {
+        showImageError("Could not open BMP image");
+        return;
+    }
+
+    BmpInfo info;
+    if (!readBmpInfo(bmp, info)) {
+        bmp.close();
+        showImageError("BMP must be uncompressed 24-bit or 32-bit");
+        return;
+    }
+
+    imageOffsetX = (SCREEN_WIDTH - static_cast<int>(info.width)) / 2;
+    imageOffsetY = (SCREEN_HEIGHT - static_cast<int>(info.height)) / 2;
+    const int sourceX = max(0, -imageOffsetX);
+    const int sourceY = max(0, -imageOffsetY);
+    const int destinationX = max(0, imageOffsetX);
+    const int destinationY = max(0, imageOffsetY);
+    const int visibleWidth = min(
+        static_cast<int>(info.width) - sourceX,
+        SCREEN_WIDTH - destinationX
+    );
+    const int visibleHeight = min(
+        static_cast<int>(info.height) - sourceY,
+        SCREEN_HEIGHT - destinationY
+    );
+    if (visibleWidth <= 0 || visibleHeight <= 0) {
+        bmp.close();
+        showImageError("BMP dimensions are not supported");
+        return;
+    }
+
+    tft.fillScreen(ILI9341_BLACK);
+    const size_t visibleRowBytes =
+        static_cast<size_t>(visibleWidth) * info.bytesPerPixel;
+    for (int row = 0; row < visibleHeight; ++row) {
+        const uint32_t sourceRow = static_cast<uint32_t>(sourceY + row);
+        const uint32_t storedRow = info.topDown
+            ? sourceRow
+            : info.height - 1 - sourceRow;
+        const uint64_t rowOffset =
+            static_cast<uint64_t>(info.pixelOffset) +
+            static_cast<uint64_t>(storedRow) * info.rowStride +
+            static_cast<uint64_t>(sourceX) * info.bytesPerPixel;
+        if (rowOffset > UINT32_MAX ||
+            !bmp.seek(static_cast<uint32_t>(rowOffset)) ||
+            bmp.read(bmpRowBuffer, visibleRowBytes) != visibleRowBytes) {
+            bmp.close();
+            showImageError("BMP pixel data could not be read");
+            return;
+        }
+
+        for (int column = 0; column < visibleWidth; ++column) {
+            const uint8_t *pixel =
+                bmpRowBuffer + column * info.bytesPerPixel;
+            bmpLineBuffer[column] = tft.color565(pixel[2], pixel[1], pixel[0]);
+        }
+        tft.drawRGBBitmap(
+            destinationX, destinationY + row, bmpLineBuffer, visibleWidth, 1
+        );
+    }
+    bmp.close();
+
+    showingImage = true;
+    Serial.print("Displaying BMP: ");
+    Serial.println(path);
+}
+
 void processGifPlayback() {
     if (!gifPlaybackActive ||
         static_cast<int32_t>(millis() - nextGifFrameAt) < 0) {
@@ -538,6 +690,10 @@ void displayImage(const char *path) {
         displayPng(path);
     } else if (hasExtension(path, ".gif")) {
         displayGif(path);
+    } else if (hasExtension(path, ".bmp")) {
+        displayBmp(path);
+    } else {
+        showImageError("Unsupported image format");
     }
     if (!selectTouchBus()) {
         Serial.println("ERROR: Could not restore touchscreen SPI bus");
@@ -567,9 +723,7 @@ void printEntryToDisplay(const char *name, const char *path,
 
     int y = LIST_TOP + displayedRows * LIST_LINE_HEIGHT;
     tft.setTextSize(1);
-    bool isImage = !isDirectory &&
-        (hasExtension(name, ".jpg") || hasExtension(name, ".jpeg") ||
-            hasExtension(name, ".png") || hasExtension(name, ".gif"));
+    bool isImage = !isDirectory;
     tft.setTextColor(isDirectory ? ILI9341_CYAN :
         (isImage ? ILI9341_YELLOW : ILI9341_WHITE));
     int textX = 8 + min(static_cast<int>(depth) * 8, 48);
@@ -614,35 +768,36 @@ void listDirectory(File &directory, const char *parentPath, uint8_t depth) {
             sizeof(path));
         ++entryCount;
 
-        for (uint8_t indent = 0; indent < depth; ++indent) {
-            Serial.print("  ");
-        }
         if (isDirectory) {
             ++directoryCount;
+            for (uint8_t indent = 0; indent < depth; ++indent) {
+                Serial.print("  ");
+            }
             Serial.print("[DIR]  ");
-        } else {
+            Serial.println(name);
+            if (!pathValid) {
+                Serial.print("Path too long; cannot open directory: ");
+                Serial.println(name);
+            }
+            printEntryToDisplay(name, pathValid ? path : "", true, depth);
+            if (depth < MAX_DIRECTORY_DEPTH && pathValid) {
+                listDirectory(entry, path, depth + 1);
+            } else if (depth >= MAX_DIRECTORY_DEPTH) {
+                Serial.println(
+                    "  Maximum directory depth reached; skipping contents"
+                );
+            }
+        } else if (pathValid && isViewableImageFile(name, entry)) {
             ++fileCount;
+            for (uint8_t indent = 0; indent < depth; ++indent) {
+                Serial.print("  ");
+            }
             Serial.print("[FILE] ");
-        }
-        Serial.print(name);
-        if (!isDirectory) {
+            Serial.print(name);
             Serial.print(" (");
             Serial.print(static_cast<unsigned long>(entry.size()));
-            Serial.print(" bytes)");
-        }
-        Serial.println();
-
-        if (!pathValid) {
-            Serial.print("Path too long; cannot open: ");
-            Serial.println(name);
-        }
-        printEntryToDisplay(name, pathValid ? path : "", isDirectory, depth);
-        if (isDirectory && depth < MAX_DIRECTORY_DEPTH) {
-            if (pathValid) {
-                listDirectory(entry, path, depth + 1);
-            }
-        } else if (isDirectory) {
-            Serial.println("  Maximum directory depth reached; skipping contents");
+            Serial.println(" bytes)");
+            printEntryToDisplay(name, path, false, depth);
         }
         entry.close();
         entry = directory.openNextFile();
@@ -787,7 +942,7 @@ void handleTouch() {
 void setup() {
     setup_display();
     setup_touch();
-    if (!cydStartup("SD Card Viewer", "1.0.0")) {
+    if (!cydStartup(CYD_APP_NAME, CYD_APP_VERSION)) {
         cydReturnToMenu();
         return;
     }
