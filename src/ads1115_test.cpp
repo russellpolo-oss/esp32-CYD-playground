@@ -12,6 +12,14 @@
 #define CYD_APP_ICON       "art/unknown.jpg"
 #define CYD_APP_ID "ads1115_test"
 
+uint16_t ads_xpos = 0;
+uint16_t ads_ypos = 0;
+bool button1 = false;
+bool button2 = false;
+bool button3 = false;
+
+
+
 
 namespace {
 
@@ -33,6 +41,53 @@ void drawChannelValue(uint8_t channel, int16_t value) {
 }
 
 } // namespace
+
+void readads1115() {
+    uint16_t ads_temp = 0;
+    if (!adsInitialized) {
+        return;
+    }
+    ads_xpos = ads.readADC_SingleEnded(0);
+    ads_ypos = ads.readADC_SingleEnded(1);
+    ads_temp = ads.readADC_SingleEnded(2);
+        // low value means jostick button pressed. 
+    if (ads_temp < 2000) {
+        button1 = true;
+    } else {
+        button1 = false;
+    }
+    ads_temp = ads.readADC_SingleEnded(3);
+        // multiplexted button 
+        // ~ 13000 means nothing pressed. 
+        // > 20000 means button 3 pressed.
+        //  < 3000 means button 2 pressed.
+    if (ads_temp > 20000) {
+        button3 = true;
+    } else {
+        button3 = false;
+    }
+    if (ads_temp < 3000) {
+        button2 = true;
+    } else {
+        button2 = false;
+    }
+    
+}
+
+// display ads_xpos + ads_ypos + buttons statuses in small line onbottom of screen.
+// in format X: %%% y: %%% z: B1: 0 B2: 0 B3: 0  (0/1 for pressed/released)
+void drawButtonStatus() {
+    tft.fillRect(0, SCREEN_HEIGHT - 16, SCREEN_WIDTH, 16, ILI9341_BLACK);
+    tft.setCursor(4, SCREEN_HEIGHT - 12);
+    tft.setTextSize(1);
+    tft.setTextColor(ILI9341_WHITE);
+    tft.printf("X: %d  Y: %d  B1:%s  B2: %s  B3: %s", 
+        ads_xpos,
+        ads_ypos,
+        button1 ? "1" : "0",
+        button2 ? "1" : "0",
+        button3 ? "1" : "0");
+}
 
 void setup() {
     setup_display();
@@ -73,6 +128,7 @@ void loop() {
         int16_t value = ads.readADC_SingleEnded(channel);
         drawChannelValue(channel, value);
     }
-
+    readads1115();
+    drawButtonStatus();
     delay(READ_INTERVAL_MS);
 }

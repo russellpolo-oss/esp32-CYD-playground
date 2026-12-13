@@ -21,6 +21,14 @@
 #include <time.h>
 #include <vector>
 
+// CYD Application Package Information
+#define CYD_APP_NAME       "WiFi Picture"
+#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_ICON       "art/unknown.jpg"
+#define CYD_APP_ID "wifi_picture"
+
+
+
 namespace {
 
 const unsigned long IMAGE_DISPLAY_MS = 10000;
@@ -411,7 +419,8 @@ void startWifi() {
 void setup() {
     setup_display();
     setup_touch();
-    if (!cydStartup("WiFi Picture", "1.0.0")) {
+  
+        if (!cydStartup(CYD_APP_NAME, CYD_APP_VERSION)) {
         cydReturnToMenu();
         return;
     }
