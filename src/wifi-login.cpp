@@ -1,0 +1,466 @@
+
+#include <SPI.h>
+#include <WiFi.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+#include "defaults.h"
+#include "common.cpp"
+#include "common_touch.cpp"
+#include "common_keyboard.h"
+
+// CYD Application Package Information
+#define CYD_APP_NAME       "WiFi Login"
+#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_ICON       "art/unknown.jpg"
+#define CYD_APP_ID "wifi_login"
+
+// Scan interval
+const unsigned long SCAN_INTERVAL = 30000;
+unsigned long lastScan = 0;
+
+// Page state machine
+enum Page { PAGE_SCAN, PAGE_SCANNING, PAGE_LOGIN };
+Page currentPage = PAGE_SCAN;
+
+// Selected network for login page
+String selectedSSID;
+int selectedSecurity = 0;
+
+// Cache of scan results so taps work after WiFi.scanDelete()
+struct NetEntry {
+  String ssid;
+  int rssi;
+  wifi_auth_mode_t sec;
+};
+NetEntry netCache[16];
+int netCacheCount = 0;
+
+// Keyboard state
+CydKbState kb;
+
+// NVS storage for saved credentials
+#include <Preferences.h>
+Preferences prefs;
+
+
+
+// ==========================================
+// Convert RSSI to percentage
+// ==========================================
+
+int signalPercent(int rssi) {
+  if (rssi <= -100) {
+    return 0;
+  }
+  if (rssi >= -50) {
+    return 100;
+  }
+  return 2 * (rssi + 100);
+}
+
+const char* securityName(wifi_auth_mode_t security) {
+  switch (security) {
+    case WIFI_AUTH_OPEN:
+      return "Open";
+    case WIFI_AUTH_WEP:
+      return "WEP";
+    case WIFI_AUTH_WPA_PSK:
+      return "WPA";
+    case WIFI_AUTH_WPA2_PSK:
+      return "WPA2";
+    case WIFI_AUTH_WPA_WPA2_PSK:
+      return "WPA/WPA2";
+    case WIFI_AUTH_ENTERPRISE:
+      return "Enterprise";
+    case WIFI_AUTH_WPA3_PSK:
+      return "WPA3";
+    case WIFI_AUTH_WPA2_WPA3_PSK:
+      return "WPA2/3";
+    case WIFI_AUTH_WAPI_PSK:
+      return "WAPI";
+    case WIFI_AUTH_OWE:
+      return "OWE";
+    case WIFI_AUTH_WPA3_ENT_192:
+      return "WPA3-192";
+    case WIFI_AUTH_WPA3_EXT_PSK:
+      return "WPA3-EXT";
+    case WIFI_AUTH_WPA3_EXT_PSK_MIXED_MODE:
+      return "WPA3-EXT2";
+    default:
+      return "Unknown";
+  }
+}
+
+// ==========================================
+// Draw screen header
+// ==========================================
+
+void drawHeader() {
+
+  tft.fillScreen(ILI9341_BLACK);
+
+  tft.fillRect(0, 0, 320, 30, ILI9341_BLUE);
+
+  tft.setTextSize(2);
+  tft.setTextColor(ILI9341_WHITE);
+  tft.setCursor(8, 7);
+
+  tft.print("System Info");
+
+  tft.setTextSize(1);
+  tft.setTextColor(ILI9341_YELLOW);
+
+  tft.setCursor(8, 36);
+  tft.print("SSID");
+
+  tft.setCursor(184, 36);
+  tft.print("SIGNAL");
+
+  tft.setCursor(263, 36);
+  tft.print("SECURITY");
+
+  tft.drawFastHLine(0, 48, 320, ILI9341_DARKGREY);
+}
+
+// ==========================================
+// Display scan results
+// ==========================================
+
+void displayNetworks(int count) {
+
+  drawHeader();
+
+  tft.setTextSize(1);
+  tft.setTextColor(ILI9341_CYAN);
+
+  tft.setCursor(8, 224);
+  tft.printf("Networks found: %d", count);
+
+  if (count == 0) {
+
+    tft.setTextSize(2);
+    tft.setTextColor(ILI9341_RED);
+    tft.setCursor(25, 105);
+    tft.print("No networks found");
+
+    return;
+  }
+
+  // Maximum rows fitting on screen
+  int rows = min(count, 7);
+
+  for (int i = 0; i < rows; i++) {
+
+    int y = 53 + (i * 24);
+
+    String ssid = WiFi.SSID(i);
+
+    if (ssid.length() == 0) {
+      ssid = "<Hidden>";
+    }
+
+    // Keep SSID within its column
+    if (ssid.length() > 18) {
+      ssid = ssid.substring(0, 17) + "~";
+    }
+
+    int rssi = WiFi.RSSI(i);
+    int percent = signalPercent(rssi);
+
+    const char* security =
+      securityName(WiFi.encryptionType(i));
+
+    // Network name
+    tft.setTextSize(2);
+    tft.setTextColor(ILI9341_WHITE);
+    tft.setCursor(8, y);
+
+    tft.print(ssid);
+
+    // Signal strength
+    tft.setTextSize(1);
+    tft.setTextColor(
+      rssi > -65 ? ILI9341_GREEN :
+      rssi > -80 ? ILI9341_YELLOW :
+                   ILI9341_RED
+    );
+
+    tft.setCursor(184, y + 5);
+    tft.printf("%d%%", percent);
+
+    // Security
+    tft.setTextColor(ILI9341_CYAN);
+    tft.setCursor(263, y + 5);
+    tft.print(security);
+
+    // Row separator
+    tft.drawFastHLine(
+      5, y + 21, 310, ILI9341_DARKGREY
+    );
+  }
+
+  if (count > 7) {
+    tft.setTextColor(ILI9341_YELLOW);
+    tft.setCursor(200, 224);
+    tft.printf("+ %d more", count - 7);
+  }
+}
+
+// ==========================================
+// Perform Wi-Fi scan
+// ==========================================
+
+void scanNetworks() {
+
+  Serial.println();
+  Serial.println("Scanning for Wi-Fi networks...");
+
+  // Pause scan-list touch handling while the screen shows
+  // "Scanning Wi-Fi..." so a stray tap can't be misread.
+  currentPage = PAGE_SCANNING;
+
+  tft.fillScreen(ILI9341_BLACK);
+
+  tft.setTextSize(2);
+  tft.setTextColor(ILI9341_WHITE);
+  tft.setCursor(25, 95);
+  tft.print("Scanning Wi-Fi...");
+
+  int count = WiFi.scanNetworks(false, true);
+
+  Serial.printf("Found %d networks\n", count);
+
+  if (count >= 0) {
+
+    for (int i = 0; i < count; i++) {
+
+      Serial.printf(
+        "%2d. %-32s RSSI: %4d dBm  %s\n",
+        i + 1,
+        WiFi.SSID(i).c_str(),
+        (int)WiFi.RSSI(i),
+        securityName(WiFi.encryptionType(i))
+      );
+    }
+
+    // Cache results for tap handling (scan cache is deleted below)
+    netCacheCount = min(count, 16);
+    for (int i = 0; i < netCacheCount; i++) {
+      netCache[i].ssid = WiFi.SSID(i);
+      netCache[i].rssi = WiFi.RSSI(i);
+      netCache[i].sec = WiFi.encryptionType(i);
+    }
+
+    displayNetworks(count);
+
+  } else {
+
+    tft.fillScreen(ILI9341_BLACK);
+    tft.setTextColor(ILI9341_RED);
+    tft.setTextSize(2);
+    tft.setCursor(20, 100);
+    tft.print("Scan failed");
+
+    Serial.printf("Wi-Fi scan error: %d\n", count);
+  }
+
+  WiFi.scanDelete();
+
+  // Only allow list taps once results are actually on screen.
+  currentPage = PAGE_SCAN;
+
+  lastScan = millis();
+}
+
+// ==========================================
+// Login page: password entry with on-screen keyboard
+// ==========================================
+
+void drawLoginPage() {
+  tft.fillScreen(ILI9341_BLACK);
+
+  // Header
+  tft.fillRect(0, 0, 320, 30, ILI9341_BLUE);
+  tft.setTextSize(2);
+  tft.setTextColor(ILI9341_WHITE);
+  tft.setCursor(8, 7);
+  tft.print("Login to ");
+  tft.print(selectedSSID);
+
+  // Password input box
+  tft.drawRect(8, 38, 304, 24, ILI9341_WHITE);
+  tft.setTextSize(1);
+  tft.setTextColor(ILI9341_YELLOW);
+  tft.setCursor(12, 44);
+  tft.print("Password:");
+
+  // Keyboard area: y=70 to 240 (height 170)
+  cydKeyboardBegin(tft, ts, kb, 0, 70, 320, 170);
+}
+
+void drawPasswordMask() {
+  // Draw the entered password (plaintext) in the input box
+  tft.fillRect(80, 38, 232, 24, ILI9341_BLACK);
+  tft.setTextSize(1);
+  tft.setTextColor(ILI9341_WHITE);
+  tft.setCursor(84, 44);
+
+  tft.print(cydKeyboardBuffer);
+}
+
+void handleLoginPage() {
+  int event = cydKeyboardUpdate(tft, ts, kb);
+
+  if (event == 1) {
+    // OK pressed: attempt connection
+    currentPage = PAGE_SCAN; // placeholder; will be replaced
+    Serial.printf("Attempting WiFi connection to %s\n", selectedSSID.c_str());
+
+    tft.fillScreen(ILI9341_BLACK);
+    tft.setTextSize(2);
+    tft.setTextColor(ILI9341_WHITE);
+    tft.setCursor(25, 100);
+    tft.print("Connecting...");
+
+    WiFi.begin(selectedSSID.c_str(), cydKeyboardBuffer);
+
+    // Wait up to 15 seconds
+    unsigned long start = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
+      delay(500);
+      Serial.print(".");
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.println("\nConnected!");
+      Serial.print("IP: ");
+      Serial.println(WiFi.localIP());
+      Serial.print("RSSI: ");
+      Serial.println(WiFi.RSSI());
+
+      // Save credentials to NVS
+      prefs.begin("wifi_creds", false);
+      prefs.putString("ssid", selectedSSID);
+      prefs.putString("pass", cydKeyboardBuffer);
+      prefs.end();
+
+      tft.fillScreen(ILI9341_BLACK);
+      tft.setTextColor(ILI9341_GREEN);
+      tft.setCursor(25, 100);
+      tft.print("Connected!");
+      tft.setCursor(25, 130);
+      tft.printf("IP: %s", WiFi.localIP().toString().c_str());
+    } else {
+      Serial.println("\nConnection failed");
+      tft.fillScreen(ILI9341_BLACK);
+      tft.setTextColor(ILI9341_RED);
+      tft.setCursor(25, 100);
+      tft.print("Login failed");
+    }
+
+    delay(3000);
+    drawHeader();
+    return;
+  }
+
+  // Redraw masked password when buffer changes
+  static int lastLen = 0;
+  int curLen = strlen(cydKeyboardBuffer);
+  if (curLen != lastLen) {
+    drawPasswordMask();
+    lastLen = curLen;
+  }
+}
+
+// ==========================================
+// Setup
+// ==========================================
+
+void setup() {
+    setup_display();
+    setup_touch();
+        if (!cydStartup(CYD_APP_NAME, CYD_APP_VERSION)) {
+        cydReturnToMenu();
+        return;
+    }
+  Serial.begin(115200);
+
+  // Backlight
+  pinMode(TFT_BL, OUTPUT);
+  digitalWrite(TFT_BL, HIGH);
+
+  // Initialize display
+  displaySPI.begin(
+    TFT_SCLK,
+    TFT_MISO,
+    TFT_MOSI,
+    TFT_CS
+  );
+
+  tft.begin();
+  tft.setRotation(1);
+
+  // Initialize NVS for saved credentials
+  prefs.begin("wifi_creds", false);
+
+  // Initialize Wi-Fi in station mode
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+
+  delay(500);
+
+  Serial.println("ESP32 CYD Wi-Fi Scanner");
+
+  // Initial scan
+  scanNetworks();
+}
+
+// ==========================================
+// Main loop
+// ==========================================
+
+void loop() {
+
+  if (currentPage == PAGE_SCAN) {
+    // Auto-rescan
+    if (millis() - lastScan >= SCAN_INTERVAL) {
+      scanNetworks();
+    }
+
+    // Handle touch on scan list
+    if (ts.touched()) {
+      TS_Point point = ts.getPoint();
+      Serial.printf("RAW touch: x=%d y=%d\n", point.x, point.y);
+      int px = constrain(map(point.x, 200, 3800, 0, SCREEN_WIDTH - 1), 0, SCREEN_WIDTH - 1);
+      int py = constrain(map(point.y, 200, 3800, 0, SCREEN_HEIGHT - 1), 0, SCREEN_HEIGHT - 1);
+      Serial.printf("MAPPED touch: px=%d py=%d\n", px, py);
+
+      // Check if touch is in the network list area (y 53 to 224)
+      if (py >= 53 && py < 224) {
+        int row = (py - 53) / 24;
+        Serial.printf("Touch row candidate: %d\n", row);
+        if (row >= 0 && row < 7) {
+          Serial.printf("Cached networks: %d\n", netCacheCount);
+          if (netCacheCount > row) {
+            selectedSSID = netCache[row].ssid;
+            selectedSecurity = netCache[row].sec;
+            Serial.printf("Selected network: %s (security %d)\n", selectedSSID.c_str(), selectedSecurity);
+
+            // Skip login for open networks
+            if (selectedSecurity == WIFI_AUTH_OPEN) {
+              Serial.println("Open network - skipping login page");
+              // TODO: auto-connect
+            } else {
+              currentPage = PAGE_LOGIN;
+              drawLoginPage();
+            }
+          }
+        }
+      }
+    }
+  } else if (currentPage == PAGE_LOGIN) {
+    handleLoginPage();
+  }
+
+  delay(100);
+}
