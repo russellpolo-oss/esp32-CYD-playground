@@ -127,25 +127,49 @@ void layout(CydKbState& kb) {
   const int row1H = 56;
   const int row2H = kb.height - row1H - gap;
 
-  // Row 1: one key per character.
+  // Letter rows: row 1 = a-m, row 2 = n-z.
+  // Numbers/symbols use a single row of smaller keys.
   const char* chars = rowChars(kb.mode);
   int count = strlen(chars);
-  int row1W = kb.width - gap * (count - 1);
-  int keyW = row1W / count;
 
-  for (int c = 0; c < count; c++) {
-    char ch = chars[c];
-    char label[2] = { ch, '\0' };
-    char insert = ch;
-    if (kb.mode == KB_MODE_CAPS) {
-      insert = toupper(ch);
-      label[0] = toupper(ch);
+  if (kb.mode == KB_MODE_ABC || kb.mode == KB_MODE_CAPS) {
+    // Two letter rows.
+    const int half1 = 13; // a-m
+    const int half2 = count - half1; // n-z
+    const int row1W = kb.width - gap * (half1 - 1);
+    const int keyW1 = row1W / half1;
+    const int row2W = kb.width - gap * (half2 - 1);
+    const int keyW2 = row2W / half2;
+
+    for (int c = 0; c < count; c++) {
+      char ch = chars[c];
+      char label[2] = { ch, '\0' };
+      char insert = ch;
+      if (kb.mode == KB_MODE_CAPS) {
+        insert = toupper(ch);
+        label[0] = toupper(ch);
+      }
+      int row = (c < half1) ? 0 : 1;
+      int col = (c < half1) ? c : c - half1;
+      int keyW = (row == 0) ? keyW1 : keyW2;
+      int ky = kb.y + row * (row1H + gap);
+      addKey(label, insert, 0, KB_MODE_ABC,
+             kb.x + col * (keyW + gap), ky, keyW, row1H);
     }
-    addKey(label, insert, 0, KB_MODE_ABC,
-           kb.x + c * (keyW + gap), kb.y, keyW, row1H);
+  } else {
+    // Single row for numbers/symbols.
+    int row1W = kb.width - gap * (count - 1);
+    int keyW = row1W / count;
+
+    for (int c = 0; c < count; c++) {
+      char ch = chars[c];
+      char label[2] = { ch, '\0' };
+      addKey(label, ch, 0, KB_MODE_ABC,
+             kb.x + c * (keyW + gap), kb.y, keyW, row1H);
+    }
   }
 
-  // Row 2: mode buttons + backspace + OK.
+  // Mode row: mode buttons + space + backspace + OK.
   int y2 = kb.y + row1H + gap;
 
   struct ModeBtn {
@@ -158,7 +182,7 @@ void layout(CydKbState& kb) {
     { "123", KB_MODE_NUM },
     { "sym", KB_MODE_SYM }
   };
-  const int modeBtnW = 44;
+  const int modeBtnW = 40;
   int mx = kb.x;
 
   for (int i = 0; i < 4; i++) {
@@ -167,6 +191,11 @@ void layout(CydKbState& kb) {
            mx, y2, modeBtnW, row2H, active);
     mx += modeBtnW + gap;
   }
+
+  // Space button
+  int spaceW = 50;
+  addKey("space", ' ', 0, KB_MODE_ABC, mx, y2, spaceW, row2H);
+  mx += spaceW + gap;
 
   // Backspace (arrow icon)
   int bsW = 44;
@@ -179,6 +208,9 @@ void layout(CydKbState& kb) {
 }
 
 void redraw(Adafruit_ILI9341& tft, CydKbState& kb) {
+  // Clear the keyboard area first so leftover keys from the
+  // previous mode (e.g. 26 letter buttons) are erased.
+  tft.fillRect(kb.x, kb.y, kb.width, kb.height, ILI9341_BLACK);
   layout(kb);
   for (int i = 0; i < keyCount; i++) {
     drawKey(tft, keys[i]);
