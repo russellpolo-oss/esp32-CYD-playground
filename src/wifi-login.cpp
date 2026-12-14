@@ -7,6 +7,8 @@
 #include "common.cpp"
 #include "common_touch.cpp"
 #include "common_keyboard.h"
+#include <SD.h>
+#include <SPI.h>
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "WiFi Login"
@@ -41,6 +43,144 @@ CydKbState kb;
 // NVS storage for saved credentials
 #include <Preferences.h>
 Preferences prefs;
+
+// Map of saved passwords: SSID -> password (kept in sync with NVS)
+#include <map>
+std::map<String, String> savedPasswords;
+
+void loadSavedPasswords() {
+  savedPasswords.clear();
+  prefs.begin("wifi_creds", true); // read-only
+  size_t keyLen = prefs.getBytesLength("keys");
+  if (keyLen > 0) {
+    std::vector<uint8_t> buf(keyLen);
+    prefs.getBytes("keys", buf.data(), keyLen);
+    // Format: [len:1][ssid bytes]['\0'][pass bytes]['\0']...
+    size_t i = 0;
+    while (i < keyLen) {
+      uint8_t len = buf[i++];
+      if (len == 0 || i + len >= keyLen) break;
+      String ssid(reinterpret_cast<const char*>(&buf[i]), len);
+      i += len;
+      // Skip NUL after ssid, then read password until NUL.
+      i++; // skip '\0'
+      size_t start = i;
+      while (i < keyLen && buf[i] != 0) i++;
+      String pass(reinterpret_cast<const char*>(&buf[start]), i - start);
+      i++; // skip '\0'
+      savedPasswords[ssid] = pass;
+    }
+  }
+  prefs.end();
+}
+
+void appendLoginToSdCard(const String& ssid, const String& pass);
+
+const int SD_CARD_CS = 5;
+const int SD_CARD_SCK = 18;
+const int SD_CARD_MISO = 19;
+const int SD_CARD_MOSI = 23;
+
+bool sdCardMounted = false;
+
+// The SD card and touchscreen share the ESP32's default SPI
+// peripheral, so the bus must be re-pointed around every SD
+// access and restored to the touch pins afterwards (same
+// pattern as sdcard_test.cpp / menu.cpp).
+bool selectSdBus() {
+  SPI.end();
+  return SPI.begin(SD_CARD_SCK, SD_CARD_MISO, SD_CARD_MOSI, SD_CARD_CS);
+}
+
+bool selectTouchBus() {
+  SPI.end();
+  return SPI.begin(TOUCH_CLK, TOUCH_MISO, TOUCH_MOSI, TOUCH_CS);
+}
+
+bool mountSdCard() {
+  if (!selectSdBus()) {
+    Serial.println("SD: SPI bus init failed");
+    return false;
+  }
+  if (!SD.begin(SD_CARD_CS, SPI)) {
+    Serial.println("SD: card mount failed");
+    selectTouchBus();
+    return false;
+  }
+  selectTouchBus();
+  return true;
+}
+
+void savePassword(const String& ssid, const String& pass) {
+  // Rebuild the whole keys blob from the map.
+  std::vector<uint8_t> buf;
+  for (auto& entry : savedPasswords) {
+    buf.push_back((uint8_t)entry.first.length());
+    for (char c : entry.first) buf.push_back((uint8_t)c);
+    buf.push_back(0);
+    for (char c : entry.second) buf.push_back((uint8_t)c);
+    buf.push_back(0);
+  }
+  prefs.begin("wifi_creds", false);
+  prefs.putBytes("keys", buf.data(), buf.size());
+  prefs.end();
+  savedPasswords[ssid] = pass;
+
+  appendLoginToSdCard(ssid, pass);
+}
+
+// ==========================================
+// SD card logging: append "<ssid>\t<password>\n"
+// to /wifi-logins.txt in the card root.
+// ==========================================
+
+void initSdCard() {
+  sdCardMounted = mountSdCard();
+  if (sdCardMounted) {
+    Serial.println("SD card ready");
+  } else {
+    Serial.println("SD card unavailable - logins will not be logged");
+  }
+}
+
+void appendLoginToSdCard(const String& ssid, const String& pass) {
+  if (!sdCardMounted) {
+    Serial.println("SD not available - login not logged");
+    return;
+  }
+
+  // Re-point the shared SPI bus at the card for this write.
+  if (!selectSdBus()) {
+    Serial.println("SD: SPI bus re-init failed");
+    sdCardMounted = false;
+    return;
+  }
+  if (!SD.begin(SD_CARD_CS, SPI)) {
+    Serial.println("SD: card re-mount failed");
+    selectTouchBus();
+    sdCardMounted = false;
+    return;
+  }
+
+  File file = SD.open("/wifi-logins.txt", FILE_APPEND);
+  if (!file) {
+    Serial.println("SD: could not open /wifi-logins.txt");
+    return;
+  }
+
+  // Create the file with a header if this is the first login.
+  if (file.size() == 0) {
+    file.println("ssid\tpassword");
+  }
+
+  file.print(ssid);
+  file.print('\t');
+  file.println(pass);
+  file.close();
+  selectTouchBus();
+
+  Serial.println("SD: login appended to /wifi-logins.txt");
+}
 
 
 
@@ -193,6 +333,17 @@ void displayNetworks(int count) {
     tft.setCursor(263, y + 5);
     tft.print(security);
 
+    // "P" badge: black on green, left of the security column,
+    // shown when a password is saved for this SSID.
+    auto it = savedPasswords.find(ssid);
+    bool hasSavedPass = (it != savedPasswords.end() && it->second.length() > 0);
+    if (hasSavedPass) {
+      tft.fillRect(243, y + 3, 14, 14, ILI9341_GREEN);
+      tft.setTextColor(ILI9341_BLACK);
+      tft.setCursor(247, y + 6);
+      tft.print("P");
+    }
+
     // Row separator
     tft.drawFastHLine(
       5, y + 21, 310, ILI9341_DARKGREY
@@ -294,12 +445,11 @@ void drawLoginPage() {
   tft.setCursor(12, 44);
   tft.print("Password:");
 
-  // Keyboard area: y=70 to 240 (height 170)
-  cydKeyboardBegin(tft, ts, kb, 0, 70, 320, 170);
+  // Keyboard area: y=66 to 240 (height 174)
+  cydKeyboardBegin(tft, ts, kb, 0, 66, 320, 174);
 }
 
 void drawPasswordMask() {
-  // Draw the entered password (plaintext) in the input box
   tft.fillRect(80, 38, 232, 24, ILI9341_BLACK);
   tft.setTextSize(1);
   tft.setTextColor(ILI9341_WHITE);
@@ -338,11 +488,8 @@ void handleLoginPage() {
       Serial.print("RSSI: ");
       Serial.println(WiFi.RSSI());
 
-      // Save credentials to NVS
-      prefs.begin("wifi_creds", false);
-      prefs.putString("ssid", selectedSSID);
-      prefs.putString("pass", cydKeyboardBuffer);
-      prefs.end();
+      // Save credentials for this SSID
+      savePassword(selectedSSID, String(cydKeyboardBuffer));
 
       tft.fillScreen(ILI9341_BLACK);
       tft.setTextColor(ILI9341_GREEN);
@@ -401,7 +548,11 @@ void setup() {
   tft.setRotation(1);
 
   // Initialize NVS for saved credentials
-  prefs.begin("wifi_creds", false);
+  loadSavedPasswords();
+  Serial.printf("Loaded %d saved password(s)\n", (int)savedPasswords.size());
+
+  // Initialize SD card for login logging
+  initSdCard();
 
   // Initialize Wi-Fi in station mode
   WiFi.mode(WIFI_STA);

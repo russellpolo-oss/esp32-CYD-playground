@@ -58,7 +58,7 @@ struct Key {
   bool active;     // mode buttons: currently selected
 };
 
-Key keys[32];
+Key keys[40];
 int keyCount = 0;
 
 const char LOWER[] = "abcdefghijklmnopqrstuvwxyz";
@@ -104,7 +104,7 @@ void drawKey(Adafruit_ILI9341& tft, const Key& key) {
 void addKey(const char* label, char insert, uint8_t action,
             CydKbMode actionMode, int x, int y, int w, int h,
             bool active = false) {
-  if (keyCount >= 32) {
+  if (keyCount >= 40) {
     return;
   }
   Key& key = keys[keyCount++];
@@ -124,8 +124,10 @@ void layout(CydKbState& kb) {
   keyCount = 0;
 
   const int gap = KEY_GAP;
-  const int row1H = 56;
-  const int row2H = kb.height - row1H - gap;
+  // Letter/mode rows must fit in kb.height without overlap:
+  // two letter rows + mode row + 3 gaps.
+  const int modeRowH = 30;
+  const int row1H = (kb.height - modeRowH - 3 * gap) / 2;
 
   // Letter rows: row 1 = a-m, row 2 = n-z.
   // Numbers/symbols use a single row of smaller keys.
@@ -170,7 +172,7 @@ void layout(CydKbState& kb) {
   }
 
   // Mode row: mode buttons + space + backspace + OK.
-  int y2 = kb.y + row1H + gap;
+  int y2 = kb.y + 2 * (row1H + gap);
 
   struct ModeBtn {
     const char* label;
@@ -188,23 +190,23 @@ void layout(CydKbState& kb) {
   for (int i = 0; i < 4; i++) {
     bool active = (kb.mode == modeBtns[i].mode);
     addKey(modeBtns[i].label, '\0', 2, modeBtns[i].mode,
-           mx, y2, modeBtnW, row2H, active);
+           mx, y2, modeBtnW, modeRowH, active);
     mx += modeBtnW + gap;
   }
 
   // Space button
-  int spaceW = 50;
-  addKey("space", ' ', 0, KB_MODE_ABC, mx, y2, spaceW, row2H);
+  int spaceW = 36;
+  addKey("' '", ' ', 0, KB_MODE_ABC, mx, y2, spaceW, modeRowH);
   mx += spaceW + gap;
 
   // Backspace (arrow icon)
   int bsW = 44;
-  addKey("", '\0', 1, KB_MODE_ABC, mx, y2, bsW, row2H);
+  addKey("", '\0', 1, KB_MODE_ABC, mx, y2, bsW, modeRowH);
   mx += bsW + gap;
 
   // OK fills the remaining width.
   int okW = kb.x + kb.width - mx;
-  addKey("OK", '\0', 0, KB_MODE_ABC, mx, y2, okW, row2H);
+  addKey("OK", '\0', 0, KB_MODE_ABC, mx, y2, okW, modeRowH);
 }
 
 void redraw(Adafruit_ILI9341& tft, CydKbState& kb) {
