@@ -48,31 +48,81 @@ Preferences prefs;
 #include <map>
 std::map<String, String> savedPasswords;
 
+
 void loadSavedPasswords() {
+
   savedPasswords.clear();
-  prefs.begin("wifi_creds", true); // read-only
-  size_t keyLen = prefs.getBytesLength("keys");
-  if (keyLen > 0) {
-    std::vector<uint8_t> buf(keyLen);
-    prefs.getBytes("keys", buf.data(), keyLen);
-    // Format: [len:1][ssid bytes]['\0'][pass bytes]['\0']...
-    size_t i = 0;
-    while (i < keyLen) {
-      uint8_t len = buf[i++];
-      if (len == 0 || i + len >= keyLen) break;
-      String ssid(reinterpret_cast<const char*>(&buf[i]), len);
-      i += len;
-      // Skip NUL after ssid, then read password until NUL.
-      i++; // skip '\0'
-      size_t start = i;
-      while (i < keyLen && buf[i] != 0) i++;
-      String pass(reinterpret_cast<const char*>(&buf[start]), i - start);
-      i++; // skip '\0'
-      savedPasswords[ssid] = pass;
-    }
+
+  if (!prefs.begin("wifi_creds", true)) {
+    Serial.println("NVS: Failed to open credentials namespace");
+    return;
   }
+
+  size_t keyLen = prefs.getBytesLength("keys");
+
+  if (keyLen == 0) {
+    Serial.println("NVS: No saved credentials found");
+    prefs.end();
+    return;
+  }
+
+  std::vector<uint8_t> buf(keyLen);
+
+  size_t bytesRead = prefs.getBytes("keys", buf.data(), keyLen);
+
   prefs.end();
+
+  if (bytesRead != keyLen) {
+    Serial.println("NVS: Failed to read credentials");
+    return;
+  }
+
+  size_t i = 0;
+
+  while (i < keyLen) {
+
+    uint8_t len = buf[i++];
+
+    // Validate SSID length and remaining buffer.
+    if (len == 0 || i + len >= keyLen) {
+      Serial.println("NVS: Invalid SSID record");
+      break;
+    }
+
+    String ssid(reinterpret_cast<const char*>(&buf[i]), len);
+    i += len;
+
+    // Verify SSID terminator.
+    if (buf[i++] != 0) {
+      Serial.println("NVS: Invalid SSID terminator");
+      break;
+    }
+
+    // Find password terminator.
+    size_t start = i;
+
+    while (i < keyLen && buf[i] != 0)
+      i++;
+
+    if (i >= keyLen) {
+      Serial.println("NVS: Invalid password record");
+      break;
+    }
+
+    String pass(reinterpret_cast<const char*>(&buf[start]), i - start);
+
+    i++; // Skip password terminator.
+
+    savedPasswords[ssid] = pass;
+
+    Serial.printf("NVS: Loaded credentials for '%s'\n", ssid.c_str());
+  }
+
+  Serial.printf("NVS: Total credentials loaded: %d\n",
+                (int)savedPasswords.size());
 }
+
+
 
 void appendLoginToSdCard(const String& ssid, const String& pass);
 
@@ -111,20 +161,52 @@ bool mountSdCard() {
   return true;
 }
 
-void savePassword(const String& ssid, const String& pass) {
-  // Rebuild the whole keys blob from the map.
+bool persistSavedPasswords() {
+  // Rebuild the complete credentials blob.
   std::vector<uint8_t> buf;
+
   for (auto& entry : savedPasswords) {
     buf.push_back((uint8_t)entry.first.length());
-    for (char c : entry.first) buf.push_back((uint8_t)c);
+
+    for (char c : entry.first)
+      buf.push_back((uint8_t)c);
+
     buf.push_back(0);
-    for (char c : entry.second) buf.push_back((uint8_t)c);
+
+    for (char c : entry.second)
+      buf.push_back((uint8_t)c);
+
     buf.push_back(0);
   }
-  prefs.begin("wifi_creds", false);
-  prefs.putBytes("keys", buf.data(), buf.size());
+
+  if (!prefs.begin("wifi_creds", false)) {
+    Serial.println("NVS: Failed to open credentials namespace");
+    return false;
+  }
+
+  size_t written = prefs.putBytes("keys", buf.data(), buf.size());
   prefs.end();
+
+  if (written != buf.size()) {
+    Serial.printf("NVS: Write failed! Expected %u, wrote %u bytes\n",
+                  (unsigned)buf.size(), (unsigned)written);
+    return false;
+  }
+
+  Serial.printf("NVS: Saved %d credentials (%u bytes)\n",
+                (int)savedPasswords.size(), (unsigned)written);
+  return true;
+}
+
+
+void savePassword(const String& ssid, const String& pass) {
+
+  // Update the map FIRST.
   savedPasswords[ssid] = pass;
+
+  if (!persistSavedPasswords()) {
+    return;
+  }
 
   appendLoginToSdCard(ssid, pass);
 }
@@ -180,6 +262,71 @@ void appendLoginToSdCard(const String& ssid, const String& pass) {
   selectTouchBus();
 
   Serial.println("SD: login appended to /wifi-logins.txt");
+}
+
+void importLoginsFromSdCard() {
+  if (!sdCardMounted) {
+    Serial.println("SD: Cannot import logins; card unavailable");
+    selectTouchBus();
+    return;
+  }
+
+  if (!selectSdBus()) {
+    Serial.println("SD: SPI bus re-init failed during login import");
+    selectTouchBus();
+    return;
+  }
+  if (!SD.begin(SD_CARD_CS, SPI)) {
+    Serial.println("SD: card re-mount failed during login import");
+    selectTouchBus();
+    return;
+  }
+
+  File file = SD.open("/wifi-logins.txt", FILE_READ);
+  if (!file) {
+    Serial.println("SD: /wifi-logins.txt not found; no logins imported");
+    selectTouchBus();
+    return;
+  }
+
+  size_t importedCount = 0;
+  while (file.available()) {
+    String line = file.readStringUntil('\n');
+    if (line.endsWith("\r")) {
+      line.remove(line.length() - 1);
+    }
+    if (line.length() == 0 || line.equalsIgnoreCase("ssid\tpassword")) {
+      continue;
+    }
+
+    int separator = line.indexOf('\t');
+    if (separator <= 0) {
+      Serial.println("SD: Ignoring malformed login record");
+      continue;
+    }
+
+    String ssid = line.substring(0, separator);
+    String pass = line.substring(separator + 1);
+    if (ssid.length() > 32) {
+      Serial.println("SD: Ignoring login record with invalid SSID length");
+      continue;
+    }
+
+    savedPasswords[ssid] = pass;
+    importedCount++;
+  }
+  file.close();
+
+  selectTouchBus();
+
+  if (importedCount == 0) {
+    Serial.println("SD: No login records to import");
+    return;
+  }
+
+  Serial.printf("SD: Imported %u login record(s)\n",
+                (unsigned)importedCount);
+  persistSavedPasswords();
 }
 
 
@@ -553,6 +700,7 @@ void setup() {
 
   // Initialize SD card for login logging
   initSdCard();
+  importLoginsFromSdCard();
 
   // Initialize Wi-Fi in station mode
   WiFi.mode(WIFI_STA);
