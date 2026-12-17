@@ -6,7 +6,10 @@
 #include "defaults.h"
 #include "common.cpp"
 #include "common_touch.cpp"
+#include "common_touch.h"
 #include "common_keyboard.h"
+#include "common_sdcard.h"
+#include "common_wifi.h"
 #include <SD.h>
 #include <SPI.h>
 
@@ -126,41 +129,6 @@ void loadSavedPasswords() {
 
 void appendLoginToSdCard(const String& ssid, const String& pass);
 
-const int SD_CARD_CS = 5;
-const int SD_CARD_SCK = 18;
-const int SD_CARD_MISO = 19;
-const int SD_CARD_MOSI = 23;
-
-bool sdCardMounted = false;
-
-// The SD card and touchscreen share the ESP32's default SPI
-// peripheral, so the bus must be re-pointed around every SD
-// access and restored to the touch pins afterwards (same
-// pattern as sdcard_test.cpp / menu.cpp).
-bool selectSdBus() {
-  SPI.end();
-  return SPI.begin(SD_CARD_SCK, SD_CARD_MISO, SD_CARD_MOSI, SD_CARD_CS);
-}
-
-bool selectTouchBus() {
-  SPI.end();
-  return SPI.begin(TOUCH_CLK, TOUCH_MISO, TOUCH_MOSI, TOUCH_CS);
-}
-
-bool mountSdCard() {
-  if (!selectSdBus()) {
-    Serial.println("SD: SPI bus init failed");
-    return false;
-  }
-  if (!SD.begin(SD_CARD_CS, SPI)) {
-    Serial.println("SD: card mount failed");
-    selectTouchBus();
-    return false;
-  }
-  selectTouchBus();
-  return true;
-}
-
 bool persistSavedPasswords() {
   // Rebuild the complete credentials blob.
   std::vector<uint8_t> buf;
@@ -215,15 +183,6 @@ void savePassword(const String& ssid, const String& pass) {
 // SD card logging: append "<ssid>\t<password>\n"
 // to /wifi-logins.txt in the card root.
 // ==========================================
-
-void initSdCard() {
-  sdCardMounted = mountSdCard();
-  if (sdCardMounted) {
-    Serial.println("SD card ready");
-  } else {
-    Serial.println("SD card unavailable - logins will not be logged");
-  }
-}
 
 void appendLoginToSdCard(const String& ssid, const String& pass) {
   if (!sdCardMounted) {
@@ -330,53 +289,6 @@ void importLoginsFromSdCard() {
 }
 
 
-
-// ==========================================
-// Convert RSSI to percentage
-// ==========================================
-
-int signalPercent(int rssi) {
-  if (rssi <= -100) {
-    return 0;
-  }
-  if (rssi >= -50) {
-    return 100;
-  }
-  return 2 * (rssi + 100);
-}
-
-const char* securityName(wifi_auth_mode_t security) {
-  switch (security) {
-    case WIFI_AUTH_OPEN:
-      return "Open";
-    case WIFI_AUTH_WEP:
-      return "WEP";
-    case WIFI_AUTH_WPA_PSK:
-      return "WPA";
-    case WIFI_AUTH_WPA2_PSK:
-      return "WPA2";
-    case WIFI_AUTH_WPA_WPA2_PSK:
-      return "WPA/WPA2";
-    case WIFI_AUTH_ENTERPRISE:
-      return "Enterprise";
-    case WIFI_AUTH_WPA3_PSK:
-      return "WPA3";
-    case WIFI_AUTH_WPA2_WPA3_PSK:
-      return "WPA2/3";
-    case WIFI_AUTH_WAPI_PSK:
-      return "WAPI";
-    case WIFI_AUTH_OWE:
-      return "OWE";
-    case WIFI_AUTH_WPA3_ENT_192:
-      return "WPA3-192";
-    case WIFI_AUTH_WPA3_EXT_PSK:
-      return "WPA3-EXT";
-    case WIFI_AUTH_WPA3_EXT_PSK_MIXED_MODE:
-      return "WPA3-EXT2";
-    default:
-      return "Unknown";
-  }
-}
 
 // ==========================================
 // Draw screen header

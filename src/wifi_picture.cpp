@@ -1,5 +1,5 @@
 //requires cydimages.php to be running on a web server
-//url, wifi ssid and password must be set in SECRETS.h
+//url must be set in SECRETS.h; Wi-Fi credentials come from NVS
 // pulls json file from webserver, parses it and displays the images in a slideshow
 
 
@@ -8,6 +8,9 @@
 #include "common.cpp"
 #include "common_touch.cpp"
 #include "common_stats.cpp"
+#include "common_sdcard.h"
+#include "common_touch.h"
+#include "common_wifi.h"
 #include "SECRETS.h"
 
 #include <ArduinoJson.h>
@@ -408,10 +411,10 @@ void displayReadyImage() {
 void startWifi() {
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
-    WiFi.begin(SSID, PASSWORD);
     lastWifiAttempt = millis();
     Serial.println("Connecting to Wi-Fi");
     showMessage("Connecting to Wi-Fi");
+    autoLoginToWifi();
 }
 
 } // namespace
@@ -454,7 +457,6 @@ void loop() {
         wifiWasConnected = false;
         if (now - lastWifiAttempt >= WIFI_RETRY_MS) {
             WiFi.disconnect();
-            WiFi.begin(SSID, PASSWORD);
             lastWifiAttempt = now;
             Serial.println("Retrying Wi-Fi connection");
             if (!hasDisplayedImage) {
