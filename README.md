@@ -5,6 +5,8 @@
 - Python 3
 - Pillow: `python -m pip install Pillow`
 - PlatformIO Core CLI, with the `pio` command available
+- For `--upload`, the `cryptography` package used by `cyd-sign.py` and
+  `cyd-verify.py`
 
 ## Application metadata
 
@@ -43,6 +45,35 @@ DEPLOY/
         paperdoll.bmp
 ```
 
+## Publish a release
+
+Add `--upload` to the normal package command. The local Ed25519 private key
+must be present beside the signing scripts:
+
+```powershell
+python cyd-package.py --upload paperdoll
+```
+
+Upload mode checks published releases at `https://kangry.com/cyd-apps/`, selects
+a semantic version, and permanently updates `CYD_APP_VERSION` in the
+application source when an increment is needed. It then builds only that
+application's PlatformIO environment, creates and verifies the package, signs
+the firmware and complete release manifest with `cyd-sign.py`, verifies both
+with `cyd-verify.py`, and uploads only after local verification succeeds. The
+manifest signature authenticates release metadata and artifact hashes; the
+firmware signature independently authenticates the firmware bytes. The private
+signing key must remain in `cyd_signing_private.pem` beside the scripts; it is
+ignored by Git and is never uploaded. The corresponding public key must be
+available as `cyd_signing_public.pem` for local verification and on the
+webserver for upload verification.
+
+The uploaded manifest contains the website's `artifacts` structure and retains
+the legacy package fields for compatibility with existing consumers. Without
+`--upload`, the utility continues to create the existing unsigned SD-card
+package and does not contact the website. The lookup response must provide a
+`releases` array (top-level, under `app`, or under `data`), and upload success
+must be confirmed with `"ok": true` or `"success": true`.
+
 ## Factory selector upload
 
 Build and upload the selector with the `menu` environment:
@@ -65,3 +96,15 @@ python scripts/set_factory_boot.py --port COM5
 ```
 
 Replace `COM5` with the device's serial port.
+
+## App updater
+
+Build the SD-card app updater with `pio run -e app-update` and upload it with
+`pio run -e app-update -t upload`. It uses the saved Wi-Fi credentials and
+mounted SD card, then checks the signed app catalog. The default `UPDATED`
+view lists installed apps with newer releases;
+`NEW` shows apps without a root manifest on the SD card, and `ALL` shows every
+verified catalog app. Downloads are SHA-256 checked before replacing files.
+Release and firmware signatures are verified using the public key embedded in
+`src/app-update.cpp`. Manifests are saved in the SD-card root, and artifact
+paths follow the signed manifest.

@@ -9,7 +9,7 @@
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "Paper Doll"
-#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_VERSION    "1.0.1"
 #define CYD_APP_ICON       "art/paperdoll.jpg"
 #define CYD_APP_ID "paperdoll"
 

@@ -1,0 +1,16 @@
+<?php
+/*
+ * CYD repository configuration.
+ * Keep this file outside the public web root whenever possible.
+ */
+return [
+    'db_dsn'  => 'mysql:host=localhost;dbname=cyd_repository;charset=utf8mb4',
+    'db_user' => 'cyd_repo_user',
+    'db_pass' => 'PUT_YOUR_DATABASE_PASSWORD_HERE',
+
+    // Absolute path to the PUBLIC Ed25519 PEM key. Never put the private key here.
+    'public_key_file' => '/absolute/path/outside/public_html/cyd_signing_public.pem',
+
+    // Maximum total request size is also limited by PHP's post_max_size/upload_max_filesize.
+    'max_artifact_bytes' => 32 * 1024 * 1024,
+];

@@ -2,6 +2,8 @@
 """Build and package a CYD application for SD-card deployment."""
 
 import argparse
+import base64
+from datetime import datetime, timezone
 import fnmatch
 import hashlib
 import json
@@ -12,6 +14,11 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
 
 try:
     from PIL import Image, UnidentifiedImageError
@@ -23,6 +30,11 @@ except ImportError:
 METADATA_KEYS = ("CYD_APP_NAME", "CYD_APP_VERSION", "CYD_APP_ICON", "CYD_APP_ID")
 SUPPORTED_ICON_FORMATS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 APPLICATION_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+SEMANTIC_VERSION_PATTERN = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+WEBSITE_BASE_URL = "https://kangry.com/cyd-apps"
+HTTP_TIMEOUT_SECONDS = 30
+SCRIPT_DIRECTORY = Path(__file__).resolve().parent
+RELEASE_SIGNATURE_DOMAIN = b"CYD-RELEASE-V1\x00"
 
 
 class PackageError(Exception):
@@ -93,6 +105,225 @@ def read_metadata(source_path):
             "and must start with a letter or number."
         )
     return metadata
+
+
+def parse_semantic_version(version):
+    match = SEMANTIC_VERSION_PATTERN.fullmatch(version)
+    if not match:
+        raise PackageError(
+            f"Invalid semantic version {version!r}; expected MAJOR.MINOR.PATCH."
+        )
+    return tuple(int(component) for component in match.groups())
+
+
+def select_upload_version(source_version, published_versions):
+    source_tuple = parse_semantic_version(source_version)
+    published_tuples = [
+        parse_semantic_version(version) for version in published_versions
+    ]
+    if not published_tuples:
+        return source_version
+
+    latest = max(published_tuples)
+    if source_tuple in published_tuples or source_tuple <= latest:
+        return f"{latest[0]}.{latest[1]}.{latest[2] + 1}"
+    return source_version
+
+
+def update_source_version(source_path, current_version, selected_version):
+    if current_version == selected_version:
+        return
+
+    version_definition = re.compile(
+        r'^([ \t]*#[ \t]*define[ \t]+CYD_APP_VERSION[ \t]+)'
+        r'("(?:\\.|[^"\\])*")([ \t]*(?:\r?\n|$))',
+        re.MULTILINE,
+    )
+    try:
+        original_bytes = source_path.read_bytes()
+        original = original_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise PackageError(f"Could not read application source version: {error}")
+
+    matches = list(version_definition.finditer(original))
+    if len(matches) != 1:
+        raise PackageError(
+            "Could not safely update the source version: expected exactly one "
+            "CYD_APP_VERSION definition."
+        )
+
+    match = matches[0]
+    try:
+        found_version = json.loads(match.group(2))
+    except json.JSONDecodeError as error:
+        raise PackageError(f"Source version definition is invalid: {error}")
+    if found_version != current_version:
+        raise PackageError(
+            "Could not safely update the source version: it changed while packaging."
+        )
+
+    replacement = (
+        match.group(1) + json.dumps(selected_version) + match.group(3)
+    )
+    updated = original[:match.start()] + replacement + original[match.end():]
+    try:
+        source_path.write_bytes(updated.encode("utf-8"))
+        saved = source_path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise PackageError(f"Could not save updated source version: {error}")
+
+    if saved != updated:
+        raise PackageError("Updated source version did not persist correctly.")
+    saved_match = version_definition.search(saved)
+    if (
+        saved_match is None
+        or json.loads(saved_match.group(2)) != selected_version
+        or saved != original[:match.start()] + replacement + original[match.end():]
+    ):
+        raise PackageError("Could not verify the updated source version.")
+
+
+def decode_json_response(body, description):
+    try:
+        return json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise PackageError(f"{description} returned invalid JSON: {error}")
+
+
+def response_message(payload):
+    if not isinstance(payload, dict):
+        return None
+    for key in ("message", "error", "detail"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, dict):
+            nested_message = value.get("message")
+            if isinstance(nested_message, str) and nested_message.strip():
+                return nested_message.strip()
+    return None
+
+
+def is_application_not_found_response(payload, app_id):
+    if not isinstance(payload, dict):
+        return False
+
+    error_value = payload.get("error")
+    code = payload.get("code")
+    if isinstance(error_value, dict):
+        code = error_value.get("code", code)
+    if isinstance(code, str) and code.lower() in {
+        "app_not_found",
+        "application_not_found",
+    }:
+        return True
+
+    message = response_message(payload)
+    if message is None:
+        return False
+    normalized = message.lower()
+    if any(
+        phrase in normalized
+        for phrase in (
+            "application not found",
+            "app not found",
+            "application does not exist",
+            "unknown application",
+        )
+    ):
+        return True
+
+    identifier = app_id.lower()
+    return any(
+        phrase in normalized
+        for phrase in (
+            f"application {identifier} not found",
+            f"app {identifier} not found",
+            f"application {identifier} does not exist",
+        )
+    )
+
+
+def extract_published_versions(payload, app_id):
+    if not isinstance(payload, dict):
+        raise PackageError("Application lookup returned an unexpected JSON response.")
+    if payload.get("success") is False:
+        message = response_message(payload) or "The website rejected the lookup."
+        raise PackageError(f"Application lookup failed: {message}")
+
+    response_app = payload.get("app")
+    if isinstance(response_app, dict):
+        returned_key = response_app.get("app_key")
+    else:
+        returned_key = None
+    if returned_key is None:
+        returned_key = payload.get("app_key", payload.get("app_id"))
+    if returned_key is not None and returned_key != app_id:
+        raise PackageError("Application lookup returned a different application.")
+
+    if returned_key is None:
+        returned_id = (
+            response_app.get("id")
+            if isinstance(response_app, dict)
+            else payload.get("id")
+        )
+        if isinstance(returned_id, str) and returned_id != app_id:
+            raise PackageError("Application lookup returned a different application.")
+
+    releases = payload.get("releases")
+    if releases is None and isinstance(response_app, dict):
+        releases = response_app.get("releases")
+    if releases is None and isinstance(payload.get("data"), dict):
+        releases = payload["data"].get("releases")
+    if not isinstance(releases, list):
+        raise PackageError(
+            "Application lookup response did not contain a releases list."
+        )
+
+    versions = []
+    for index, release in enumerate(releases):
+        if isinstance(release, str):
+            version = release
+        elif isinstance(release, dict):
+            version = release.get("version")
+        else:
+            version = None
+        if not isinstance(version, str):
+            raise PackageError(
+                f"Application lookup returned an invalid release at index {index}."
+            )
+        parse_semantic_version(version)
+        versions.append(version)
+    return versions
+
+
+def fetch_published_versions(app_id):
+    encoded_app_id = urllib.parse.quote(app_id, safe="")
+    url = f"{WEBSITE_BASE_URL}/index.php?action=app&id={encoded_app_id}"
+    request = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+            body = response.read()
+    except urllib.error.HTTPError as error:
+        body = error.read()
+        if error.code == 404:
+            payload = decode_json_response(body, "Application lookup")
+            if is_application_not_found_response(payload, app_id):
+                return []
+            message = response_message(payload) or "Unexpected 404 response."
+            raise PackageError(f"Application lookup failed (HTTP 404): {message}")
+        payload = decode_json_response(body, "Application lookup")
+        message = response_message(payload) or error.reason
+        raise PackageError(
+            f"Application lookup failed (HTTP {error.code}): {message}"
+        )
+    except urllib.error.URLError as error:
+        raise PackageError(f"Website unavailable during application lookup: {error}")
+    except OSError as error:
+        raise PackageError(f"Website unavailable during application lookup: {error}")
+
+    payload = decode_json_response(body, "Application lookup")
+    return extract_published_versions(payload, app_id)
 
 
 def resolve_icon(icon_value, project_dir):
@@ -317,6 +548,261 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def run_signer(signed_file, description="firmware"):
+    signer = SCRIPT_DIRECTORY / "cyd-sign.py"
+    if not signer.is_file():
+        raise PackageError(f"Signing script was not found: {signer}")
+    try:
+        result = subprocess.run(
+            [sys.executable, str(signer), str(signed_file)],
+            cwd=SCRIPT_DIRECTORY,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError as error:
+        raise PackageError(f"Could not start {description} signing: {error}")
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise PackageError(f"{description.capitalize()} signing failed: {detail}")
+
+    digest_match = re.search(r"^SHA256:\s*([0-9a-fA-F]{64})\s*$",
+                             result.stdout, re.MULTILINE)
+    signature_match = re.search(r"^Signature:\s*(\S+)\s*$",
+                                result.stdout, re.MULTILINE)
+    if digest_match is None or signature_match is None:
+        raise PackageError(
+            f"Signing script returned incomplete {description} signature data."
+        )
+
+    digest = digest_match.group(1).lower()
+    signature = signature_match.group(1)
+    try:
+        decoded_signature = base64.b64decode(signature, validate=True)
+    except (ValueError, base64.binascii.Error) as error:
+        raise PackageError(f"Signing script returned invalid Base64: {error}")
+    if len(decoded_signature) != 64:
+        raise PackageError(
+            f"Signing script returned an invalid {description} Ed25519 signature."
+        )
+    if digest != sha256_file(signed_file):
+        raise PackageError(f"Signing script returned an incorrect {description} SHA256.")
+    return digest, signature
+
+
+def verify_file_signature(signed_file, digest, signature, description):
+    verifier = SCRIPT_DIRECTORY / "cyd-verify.py"
+    if not verifier.is_file():
+        raise PackageError(f"Signature verification script was not found: {verifier}")
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(verifier),
+                str(signed_file),
+                digest,
+                signature,
+            ],
+            cwd=SCRIPT_DIRECTORY,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError as error:
+        raise PackageError(f"Could not start signature verification: {error}")
+    if result.stdout:
+        print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
+    if result.returncode != 0:
+        raise PackageError(f"{description.capitalize()} signature verification failed.")
+
+
+def create_upload_manifest(metadata, firmware_path, icon_path,
+                           firmware_digest, signature):
+    app_id = metadata["CYD_APP_ID"]
+    firmware_name = f"{app_id}.bin"
+    icon_name = f"{app_id}.bmp"
+    firmware_size = firmware_path.stat().st_size
+    icon_size = icon_path.stat().st_size
+    return {
+        "format": 1,
+        "id": app_id,
+        "name": metadata["CYD_APP_NAME"],
+        "version": metadata["CYD_APP_VERSION"],
+        "imagefile": f"images/{firmware_name}",
+        "icon": f"images/{icon_name}",
+        "board": "ESP32-2432S028R",
+        "image_size": firmware_size,
+        "sha256": firmware_digest,
+        "release_date": datetime.now(timezone.utc).isoformat(
+            timespec="seconds"
+        ).replace("+00:00", "Z"),
+        "artifacts": {
+            "firmware": {
+                "file": firmware_name,
+                "size": firmware_size,
+                "sha256": firmware_digest,
+                "signature": signature,
+            },
+            "icon": {
+                "file": icon_name,
+                "size": icon_size,
+                "sha256": sha256_file(icon_path),
+            },
+        },
+    }
+
+
+def release_signature_payload(manifest):
+    unsigned_manifest = dict(manifest)
+    unsigned_manifest.pop("release_signature", None)
+    canonical_json = json.dumps(
+        unsigned_manifest,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return RELEASE_SIGNATURE_DOMAIN + canonical_json.encode("utf-8")
+
+
+def verify_upload_package(manifest_path, firmware_path, icon_path,
+                          app_id, version):
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise PackageError(f"Could not validate upload manifest: {error}")
+    if manifest.get("id") != app_id or manifest.get("version") != version:
+        raise PackageError("Upload manifest has an unexpected application ID or version.")
+
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, dict):
+        raise PackageError("Upload manifest is missing its artifacts object.")
+    expected_artifacts = {
+        "firmware": (firmware_path, f"{app_id}.bin"),
+        "icon": (icon_path, f"{app_id}.bmp"),
+    }
+    for key, (path, expected_filename) in expected_artifacts.items():
+        artifact = artifacts.get(key)
+        if not isinstance(artifact, dict):
+            raise PackageError(f"Upload manifest is missing the {key} artifact.")
+        if artifact.get("file") != expected_filename:
+            raise PackageError(f"Upload manifest has an invalid {key} filename.")
+        if artifact.get("size") != path.stat().st_size:
+            raise PackageError(f"Upload manifest has an incorrect {key} size.")
+        if artifact.get("sha256") != sha256_file(path):
+            raise PackageError(f"Upload manifest has an incorrect {key} SHA256.")
+
+    firmware_signature = artifacts["firmware"].get("signature")
+    if not isinstance(firmware_signature, str):
+        raise PackageError("Upload manifest is missing the firmware signature.")
+    release_signature = manifest.get("release_signature")
+    if not isinstance(release_signature, str):
+        raise PackageError("Upload manifest is missing its release signature.")
+    for label, signature in (
+        ("Firmware", firmware_signature),
+        ("Release", release_signature),
+    ):
+        try:
+            decoded = base64.b64decode(signature, validate=True)
+        except (ValueError, base64.binascii.Error) as error:
+            raise PackageError(f"{label} signature is invalid Base64: {error}")
+        if len(decoded) != 64:
+            raise PackageError(f"{label} signature has an invalid Ed25519 length.")
+    return firmware_signature, release_signature
+
+
+def build_multipart_body(manifest_text, artifacts, boundary):
+    body = bytearray()
+    boundary_bytes = boundary.encode("ascii")
+
+    def add_part(headers, content):
+        body.extend(b"--" + boundary_bytes + b"\r\n")
+        for header in headers:
+            body.extend(header.encode("utf-8") + b"\r\n")
+        body.extend(b"\r\n")
+        body.extend(content)
+        body.extend(b"\r\n")
+
+    add_part(
+        [
+            'Content-Disposition: form-data; name="manifest"',
+            "Content-Type: application/json; charset=utf-8",
+        ],
+        manifest_text.encode("utf-8"),
+    )
+    for key, path in artifacts.items():
+        content_type = "image/bmp" if key == "icon" else "application/octet-stream"
+        add_part(
+            [
+                f'Content-Disposition: form-data; name="artifact_{key}"; '
+                f'filename="{path.name}"',
+                f"Content-Type: {content_type}",
+            ],
+            path.read_bytes(),
+        )
+    body.extend(b"--" + boundary_bytes + b"--\r\n")
+    return bytes(body)
+
+
+def upload_package(manifest, firmware_path, icon_path):
+    url = f"{WEBSITE_BASE_URL}/index.php?action=upload"
+    boundary = "----CYDPackage" + uuid.uuid4().hex
+    manifest_text = json.dumps(manifest, indent=4, ensure_ascii=False)
+    body = build_multipart_body(
+        manifest_text,
+        {"firmware": firmware_path, "icon": icon_path},
+        boundary,
+    )
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Accept": "application/json",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+            response_body = response.read()
+    except urllib.error.HTTPError as error:
+        response_body = error.read()
+        try:
+            payload = decode_json_response(response_body, "Upload")
+        except PackageError:
+            payload = {}
+        message = response_message(payload) or str(error.reason)
+        if error.code == 409:
+            raise PackageError(f"Upload rejected: duplicate version conflict. {message}")
+        raise PackageError(f"Upload failed (HTTP {error.code}): {message}")
+    except urllib.error.URLError as error:
+        raise PackageError(f"Website unavailable during upload: {error}")
+    except OSError as error:
+        raise PackageError(f"Website unavailable during upload: {error}")
+
+    payload = decode_json_response(response_body, "Upload")
+    if not isinstance(payload, dict):
+        raise PackageError("Upload returned an unexpected JSON response.")
+    if payload.get("ok") is not True and payload.get("success") is not True:
+        message = response_message(payload) or "The website did not confirm success."
+        lowered = message.lower()
+        code = payload.get("code")
+        if (
+            code in ("duplicate_version", "version_conflict")
+            or ("version" in lowered and
+                ("duplicate" in lowered or "already exists" in lowered))
+        ):
+            raise PackageError(f"Upload rejected: duplicate version conflict. {message}")
+        raise PackageError(f"Upload failed: {message}")
+    return payload
+
+
 def verify_package(manifest_path, firmware_path, icon_path, image_size, checksum):
     if not firmware_path.is_file() or firmware_path.stat().st_size == 0:
         raise PackageError(f"Firmware binary is missing or empty: {firmware_path}")
@@ -361,9 +847,30 @@ def display_path(path):
         return str(path)
 
 
+def promote_upload_package(staged_manifest, staged_firmware, staged_icon,
+                          deploy_dir, app_id):
+    images_dir = deploy_dir / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    destinations = (
+        (staged_manifest, deploy_dir / f"{app_id}.json"),
+        (staged_firmware, images_dir / f"{app_id}.bin"),
+        (staged_icon, images_dir / f"{app_id}.bmp"),
+    )
+    try:
+        for source, destination in destinations:
+            os.replace(source, destination)
+    except OSError as error:
+        raise PackageError(f"Could not publish verified package files: {error}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Build and package a CYD application.")
     parser.add_argument("application", help="application name or .cpp filename")
+    parser.add_argument(
+        "--upload",
+        action="store_true",
+        help="version, sign, verify, and publish the package to the website",
+    )
     args = parser.parse_args()
 
     try:
@@ -374,6 +881,40 @@ def main():
         source_path = resolve_source(args.application, project_dir)
         metadata = read_metadata(source_path)
         icon_source = resolve_icon(metadata["CYD_APP_ICON"], project_dir)
+
+        if args.upload:
+            parse_semantic_version(metadata["CYD_APP_VERSION"])
+            print("Checking published versions...")
+            published_versions = fetch_published_versions(
+                metadata["CYD_APP_ID"]
+            )
+            if published_versions:
+                latest_version = max(
+                    published_versions, key=parse_semantic_version
+                )
+                print(f"Latest published version: {latest_version}")
+            else:
+                latest_version = None
+                print("No published versions found.")
+
+            source_version = metadata["CYD_APP_VERSION"]
+            selected_version = select_upload_version(
+                source_version, published_versions
+            )
+            print(f"Source version: {source_version}")
+            print(f"Selected version: {selected_version}\n")
+            if selected_version != source_version:
+                print("Updating source version...")
+                update_source_version(
+                    source_path, source_version, selected_version
+                )
+                metadata = read_metadata(source_path)
+                if metadata["CYD_APP_VERSION"] != selected_version:
+                    raise PackageError(
+                        "Could not verify the updated source version."
+                    )
+                print("Source version saved.\n")
+
         pio = find_platformio()
         global_options, environments = load_platformio_config(pio, project_dir)
 
@@ -386,6 +927,7 @@ def main():
         environment, environment_settings = select_environment(
             source_path, project_dir, global_options, environments
         )
+        print("Building application...")
         build_output = run_build(pio, project_dir, environment)
         firmware_source = select_firmware(
             environment,
@@ -404,6 +946,110 @@ def main():
         firmware_destination = images_dir / f"{app_id}.bin"
         icon_destination = images_dir / f"{app_id}.bmp"
         manifest_destination = deploy_dir / f"{app_id}.json"
+
+        if args.upload:
+            print("Creating package...")
+            with tempfile.TemporaryDirectory(
+                prefix=f".{app_id}-package-", dir=deploy_dir
+            ) as temporary_directory:
+                staging_dir = Path(temporary_directory)
+                staged_images_dir = staging_dir / "images"
+                staged_images_dir.mkdir()
+                staged_firmware = staged_images_dir / f"{app_id}.bin"
+                staged_icon = staged_images_dir / f"{app_id}.bmp"
+                staged_manifest = staging_dir / f"{app_id}.json"
+
+                convert_icon(icon_source, staged_icon)
+                shutil.copyfile(firmware_source, staged_firmware)
+
+                print("Signing firmware...")
+                firmware_digest, firmware_signature = run_signer(
+                    staged_firmware
+                )
+                print("Verifying firmware signature...")
+                verify_file_signature(
+                    staged_firmware,
+                    firmware_digest,
+                    firmware_signature,
+                    "firmware",
+                )
+
+                manifest = create_upload_manifest(
+                    metadata,
+                    staged_firmware,
+                    staged_icon,
+                    firmware_digest,
+                    firmware_signature,
+                )
+                release_payload_path = staging_dir / "release-signature-input.bin"
+                release_payload_path.write_bytes(
+                    release_signature_payload(manifest)
+                )
+                print("Signing release manifest...")
+                release_digest, release_signature = run_signer(
+                    release_payload_path, "release manifest"
+                )
+                print("Verifying release manifest signature...")
+                verify_file_signature(
+                    release_payload_path,
+                    release_digest,
+                    release_signature,
+                    "release manifest",
+                )
+                manifest["release_signature"] = release_signature
+
+                staged_manifest.write_text(
+                    json.dumps(manifest, indent=4, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                verify_package(
+                    staged_manifest,
+                    staged_firmware,
+                    staged_icon,
+                    staged_firmware.stat().st_size,
+                    firmware_digest,
+                )
+                _, validated_release_signature = verify_upload_package(
+                    staged_manifest,
+                    staged_firmware,
+                    staged_icon,
+                    app_id,
+                    metadata["CYD_APP_VERSION"],
+                )
+                if validated_release_signature != release_signature:
+                    raise PackageError(
+                        "Upload manifest release signature changed during packaging."
+                    )
+                print("Package verification successful.\n")
+
+                # Only replace the previous local package after every staged
+                # artifact, manifest field, and signature has been verified.
+                promote_upload_package(
+                    staged_manifest,
+                    staged_firmware,
+                    staged_icon,
+                    deploy_dir,
+                    app_id,
+                )
+
+                print("Uploading package...")
+                upload_response = upload_package(
+                    manifest,
+                    firmware_destination,
+                    icon_destination,
+                )
+
+            print("Upload successful.")
+            server_message = response_message(upload_response)
+            if server_message:
+                print(server_message)
+            print(f"\nApplication: {metadata['CYD_APP_NAME']}")
+            print(f"Version: {metadata['CYD_APP_VERSION']}")
+            print("PACKAGE SUCCESSFUL")
+            print(display_path(manifest_destination))
+            print(display_path(firmware_destination))
+            print(display_path(icon_destination))
+            return 0
 
         print("Processing icon...")
         convert_icon(icon_source, icon_destination)

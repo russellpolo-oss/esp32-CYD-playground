@@ -1,0 +1,4 @@
+# Prevent direct access to configuration and setup files.
+<FilesMatch "^(config\.php|config\.php\.example|create_database\.sql|README\.md)$">
+    Require all denied
+</FilesMatch>

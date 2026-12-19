@@ -23,6 +23,13 @@ static const int PALETTE_BOX_TOP = 12;
 static const int PALETTE_BOX_GAP = 6;
 static const int PALETTE_COUNT = sizeof(palette) / sizeof(palette[0]);
 
+
+// CYD Application Package Information
+#define CYD_APP_NAME       "Paint"
+#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_ICON       "art/unknown.jpg"
+#define CYD_APP_ID "paint"
+
 uint16_t penColor = ILI9341_WHITE;
 int selectedColor = 0;
 bool wasTouched = false;
@@ -48,7 +55,7 @@ void drawPalette() {
 void setup() {
     setup_display();
     setup_touch();
-    if (!cydStartup("Paint", "1.0.0")) {
+    if (!cydStartup(CYD_APP_NAME, CYD_APP_VERSION)) {
         cydReturnToMenu();
         return;
     }
