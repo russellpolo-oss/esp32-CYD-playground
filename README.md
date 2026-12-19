@@ -29,9 +29,11 @@ python cyd-package.py paperdoll
 python cyd-package.py paperdoll.cpp
 ```
 
-The utility builds the project with PlatformIO, then places the application
-manifest and images in `~/Desktop/DEPLOY/`. The `DEPLOY` directory mirrors the
-files and folder structure to copy to the SD card:
+The utility builds only the PlatformIO environment that includes the requested
+application source, then places the application manifest and images in
+`~/Desktop/DEPLOY/`. PlatformIO's incremental build is used, so an unchanged
+application that was already built does not need to be rebuilt. The `DEPLOY`
+directory mirrors the files and folder structure to copy to the SD card:
 
 ```text
 DEPLOY/

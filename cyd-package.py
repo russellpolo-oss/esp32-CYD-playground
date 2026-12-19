@@ -211,11 +211,11 @@ def source_is_selected(source_path, project_dir, source_dir, settings, global_op
     return included
 
 
-def run_build(pio, project_dir):
-    print("Compiling with PlatformIO...")
+def run_build(pio, project_dir, environment):
+    print(f"Compiling {environment} with PlatformIO...")
     try:
         process = subprocess.Popen(
-            [pio, "run"],
+            [pio, "run", "-e", environment],
             cwd=project_dir,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -266,7 +266,7 @@ def firmware_for_environment(environment, settings, global_options, build_output
     return (build_dir / environment / "firmware.bin").resolve()
 
 
-def select_firmware(source_path, project_dir, global_options, environments, build_output):
+def select_environment(source_path, project_dir, global_options, environments):
     source_dir = global_options.get("src_dir", "src")
     matching = [
         (name, settings)
@@ -279,27 +279,24 @@ def select_firmware(source_path, project_dir, global_options, environments, buil
         raise PackageError(
             f"No PlatformIO environment includes {source_path.name} in its source filter."
         )
-
-    built = []
-    for name, settings in matching:
-        firmware = firmware_for_environment(
-            name, settings, global_options, build_output, project_dir
-        )
-        if firmware.is_file() and firmware.stat().st_size > 0:
-            built.append((name, firmware))
-
-    if len(built) > 1:
-        names = ", ".join(name for name, _ in built)
-        raise PackageError(
-            f"Multiple PlatformIO environments built this application ({names}); "
-            "refusing to choose a firmware binary arbitrarily."
-        )
-    if not built:
+    if len(matching) > 1:
         names = ", ".join(name for name, _ in matching)
         raise PackageError(
-            f"No non-empty firmware binary was found for environment(s): {names}."
+            f"Multiple PlatformIO environments include {source_path.name} ({names}); "
+            "refusing to build more than one environment."
         )
-    return built[0][1]
+    return matching[0]
+
+
+def select_firmware(environment, settings, global_options, build_output, project_dir):
+    firmware = firmware_for_environment(
+        environment, settings, global_options, build_output, project_dir
+    )
+    if not firmware.is_file() or firmware.stat().st_size == 0:
+        raise PackageError(
+            f"No non-empty firmware binary was found for environment: {environment}."
+        )
+    return firmware
 
 
 def convert_icon(source_path, destination_path):
@@ -386,9 +383,16 @@ def main():
         print(f"Version:     {metadata['CYD_APP_VERSION']}")
         print(f"ID:          {metadata['CYD_APP_ID']}\n")
 
-        build_output = run_build(pio, project_dir)
+        environment, environment_settings = select_environment(
+            source_path, project_dir, global_options, environments
+        )
+        build_output = run_build(pio, project_dir, environment)
         firmware_source = select_firmware(
-            source_path, project_dir, global_options, environments, build_output
+            environment,
+            environment_settings,
+            global_options,
+            build_output,
+            project_dir,
         )
 
         deploy_dir = Path.home() / "Desktop" / "DEPLOY"
