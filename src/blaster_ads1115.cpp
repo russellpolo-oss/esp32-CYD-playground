@@ -7,7 +7,7 @@
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "blaster"
-#define CYD_APP_VERSION    "1.0.2"
+#define CYD_APP_VERSION    "1.0.3"
 #define CYD_APP_ICON       "art/unknown.jpg"
 #define CYD_APP_ID "blaster_ads1115"
 
@@ -25,9 +25,10 @@
 #define ADS1115_SDA_PIN 27
 #define ADS1115_SCL_PIN 22
 #define ADS1115_ADDRESS 0x48
-#define ADS1115_Y_MIN 1000
-#define ADS1115_Y_MAX 25000
-#define ADS1115_Y_MAX_POSSIBLE 28000
+#define ADS1115_Y_CENTER 13200       // nominal centered reading (half of 3.3V)
+#define ADS1115_Y_CENTER_TOLERANCE 4000 // max offset accepted when calibrating center
+#define ADS1115_Y_DEADZONE 3000      // offset from center that counts as "centered"
+#define SHIP_SPEED 6                 // pixels moved per frame while joystick is held
 #define ADS1115_FIRE_THRESHOLD 4000
 #define ADS1115_SHOCKWAVE_THRESHOLD 20000
 
@@ -291,7 +292,8 @@ bool fireDown = false;
 bool fireTapped = false;
 bool shockwaveDown = false;
 bool shockwaveTapped = false;
-int controlY = SCREEN_HEIGHT / 2;
+int joystickCenterY = ADS1115_Y_CENTER;
+int shipDirection = 0; // -1 = up, 0 = stopped, 1 = down
 int shipY = SCREEN_HEIGHT / 2;
 bool gameOverDrawn = false;
 
@@ -413,6 +415,7 @@ void resetGame() {
   score = 0;
   gameOver = false;
   gameOverDrawn = false;
+  shipY = SCREEN_HEIGHT / 2;
   bulletActive = false;
   current_max_bullets=1; 
   shockwaveX =0 ;
@@ -472,12 +475,24 @@ void updateControls() {
   }
 
   int yReading = ads.readADC_SingleEnded(1);
-  // reverse y value so that higher voltage = higher y position
-  yReading = ADS1115_Y_MAX_POSSIBLE - yReading;
   int buttonReading = ads.readADC_SingleEnded(3);
-  yReading = constrain(yReading, ADS1115_Y_MIN, ADS1115_Y_MAX);
-  controlY = map(yReading, ADS1115_Y_MIN, ADS1115_Y_MAX,
-      0, SCREEN_HEIGHT - 1);
+
+  // Use the resting position at startup as center, unless the stick is being held.
+  if (!controlsInitialized &&
+      abs(yReading - ADS1115_Y_CENTER) <= ADS1115_Y_CENTER_TOLERANCE) {
+    joystickCenterY = yReading;
+  }
+
+  // Higher voltage moves the ship up; inside the dead zone it stays put.
+  int yOffset = yReading - joystickCenterY;
+  if (yOffset > ADS1115_Y_DEADZONE) {
+    shipDirection = -1;
+  } else if (yOffset < -ADS1115_Y_DEADZONE) {
+    shipDirection = 1;
+  } else {
+    shipDirection = 0;
+  }
+
 // swaped location of butotons. 
   bool shockwavePressed = buttonReading < ADS1115_FIRE_THRESHOLD;
   bool firePressed = buttonReading > ADS1115_SHOCKWAVE_THRESHOLD;
@@ -581,7 +596,7 @@ void blaster_game()
     return;
   }
 
-  shipY = constrain(controlY - SHIPSIZE / 2, MINY,
+  shipY = constrain(shipY + shipDirection * SHIP_SPEED, MINY,
       SCREEN_HEIGHT - SHIPSIZE);
 
   if (shockwaveTapped) {
