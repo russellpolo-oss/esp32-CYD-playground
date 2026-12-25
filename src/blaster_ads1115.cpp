@@ -7,7 +7,7 @@
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "blaster"
-#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_VERSION    "1.0.2"
 #define CYD_APP_ICON       "art/unknown.jpg"
 #define CYD_APP_ID "blaster_ads1115"
 
@@ -27,6 +27,7 @@
 #define ADS1115_ADDRESS 0x48
 #define ADS1115_Y_MIN 1000
 #define ADS1115_Y_MAX 25000
+#define ADS1115_Y_MAX_POSSIBLE 28000
 #define ADS1115_FIRE_THRESHOLD 4000
 #define ADS1115_SHOCKWAVE_THRESHOLD 20000
 
@@ -470,14 +471,16 @@ void updateControls() {
     return;
   }
 
-  int yReading = ads.readADC_SingleEnded(0);
+  int yReading = ads.readADC_SingleEnded(1);
+  // reverse y value so that higher voltage = higher y position
+  yReading = ADS1115_Y_MAX_POSSIBLE - yReading;
   int buttonReading = ads.readADC_SingleEnded(3);
   yReading = constrain(yReading, ADS1115_Y_MIN, ADS1115_Y_MAX);
   controlY = map(yReading, ADS1115_Y_MIN, ADS1115_Y_MAX,
       0, SCREEN_HEIGHT - 1);
-
-  bool firePressed = buttonReading < ADS1115_FIRE_THRESHOLD;
-  bool shockwavePressed = buttonReading > ADS1115_SHOCKWAVE_THRESHOLD;
+// swaped location of butotons. 
+  bool shockwavePressed = buttonReading < ADS1115_FIRE_THRESHOLD;
+  bool firePressed = buttonReading > ADS1115_SHOCKWAVE_THRESHOLD;
   if (!controlsInitialized) {
     fireDown = firePressed;
     shockwaveDown = shockwavePressed;
