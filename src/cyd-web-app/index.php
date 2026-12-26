@@ -9,6 +9,7 @@ declare(strict_types=1);
  *   GET  /index.php?app=paperdoll    Application details
  *   GET  /index.php?action=catalog   Catalog JSON
  *   GET  /index.php?action=app&id=paperdoll
+ *   GET  /index.php?action=app&id=paperdoll&limit=1   Newest release only
  *   GET  /index.php?action=manifest&release_id=123
  *   GET  /index.php?action=download&artifact_id=456
  *   POST /index.php?action=upload    Multipart upload API
@@ -351,7 +352,8 @@ function catalogData(PDO $pdo): array {
     return $pdo->query($sql)->fetchAll();
 }
 
-function appData(PDO $pdo, string $appKey): ?array {
+// $limit: number of releases to return, newest first. Null returns all of them.
+function appData(PDO $pdo, string $appKey, ?int $limit = null): ?array {
     $stmt = $pdo->prepare('SELECT * FROM cyd_apps WHERE app_key = ?');
     $stmt->execute([$appKey]);
     $app = $stmt->fetch();
@@ -359,7 +361,8 @@ function appData(PDO $pdo, string $appKey): ?array {
 
     $stmt = $pdo->prepare(
         'SELECT id, version, release_date, created_at, manifest_json
-         FROM cyd_releases WHERE app_id = ? ORDER BY created_at DESC, id DESC'
+         FROM cyd_releases WHERE app_id = ? ORDER BY created_at DESC, id DESC' .
+        ($limit === null ? '' : ' LIMIT ' . $limit)
     );
     $stmt->execute([$app['id']]);
     $releases = $stmt->fetchAll();
@@ -398,7 +401,12 @@ if ($action === 'catalog') {
 if ($action === 'app') {
     $key = (string)($_GET['id'] ?? '');
     if (!validateId($key)) fail('Invalid application ID.');
-    $data = appData($pdo, $key);
+    $limit = null;
+    if (isset($_GET['limit'])) {
+        $limit = filter_input(INPUT_GET, 'limit', FILTER_VALIDATE_INT);
+        if (!$limit || $limit < 1) fail('Invalid limit.');
+    }
+    $data = appData($pdo, $key, $limit);
     if (!$data) fail('Application not found.', 404);
     jsonResponse(['ok' => true] + $data);
 }

@@ -24,7 +24,7 @@
 #include <vector>
 
 #define CYD_APP_NAME "App Update"
-#define CYD_APP_VERSION "1.0.1"
+#define CYD_APP_VERSION "1.0.2"
 #define CYD_APP_ICON "art/unknown.jpg"
 #define CYD_APP_ID "app_update"
 
@@ -47,7 +47,7 @@ const uint32_t CLOCK_SYNC_TIMEOUT_MS = 15000;
 const size_t MAX_JSON_BYTES = 48 * 1024;
 const uint32_t MAX_ARTIFACT_BYTES = 32UL * 1024UL * 1024UL;
 const size_t MAX_APPS = 64;
-const size_t MAX_ARTIFACTS = 16;
+const size_t MAX_ARTIFACTS = 32; // same as the website
 const size_t ROW_COUNT = 3;
 const int FILTER_TOP = 31;
 const int FILTER_HEIGHT = 24;
@@ -1128,7 +1128,7 @@ bool loadReleaseDetails(
     JsonDocument response;
     if (!fetchJson(
             String("https://kangry.com/cyd-apps/index.php?action=app&id=") +
-                appId,
+                appId + "&limit=1", // all releases together can be too large
             response)) {
         return false;
     }
@@ -1611,6 +1611,46 @@ bool downloadArtifact(const ArtifactDownload& artifact, String& failure) {
     return true;
 }
 
+// True if the SD card already holds exactly this version of a file.
+bool isArtifactInstalled(const ArtifactDownload& artifact) {
+    uint8_t expectedDigest[32];
+    if (!parseSha256(artifact.sha256, expectedDigest)) {
+        return false;
+    }
+    SdBusScope sdBus;
+    const String path = absolutePath(artifact.relativePath);
+    if (!sdBus.ready() || !SD.exists(path.c_str())) {
+        return false;
+    }
+    File file = SD.open(path.c_str(), FILE_READ);
+    if (!file || file.isDirectory() || file.size() != artifact.size) {
+        if (file) {
+            file.close();
+        }
+        return false;
+    }
+
+    mbedtls_sha256_context hash;
+    mbedtls_sha256_init(&hash);
+    bool valid = mbedtls_sha256_starts(&hash, 0) == 0;
+    uint8_t buffer[1024];
+    uint32_t remaining = artifact.size;
+    while (valid && remaining > 0) {
+        const size_t wanted =
+            remaining < sizeof(buffer) ? remaining : sizeof(buffer);
+        const size_t received = file.read(buffer, wanted);
+        valid = received == wanted &&
+                mbedtls_sha256_update(&hash, buffer, received) == 0;
+        remaining -= wanted;
+    }
+    file.close();
+    uint8_t actualDigest[32];
+    valid = valid && mbedtls_sha256_finish(&hash, actualDigest) == 0 &&
+            memcmp(actualDigest, expectedDigest, sizeof(actualDigest)) == 0;
+    mbedtls_sha256_free(&hash);
+    return valid;
+}
+
 bool replaceSdFile(const String& tempPath, const String& destinationPath) {
     SdBusScope sdBus;
     if (!sdBus.ready()) {
@@ -1655,16 +1695,35 @@ bool installRelease(AppRelease& app) {
     const String manifestTemp = temporaryPath(manifestRelativePath);
     removeTemporaryFiles(app, manifestTemp);
 
+    std::vector<ArtifactDownload> changedArtifacts;
     for (size_t i = 0; i < app.artifacts.size(); ++i) {
         char title[48];
         snprintf(
-            title, sizeof(title), "Downloading %u/%u",
+            title, sizeof(title), "Checking %u/%u",
             static_cast<unsigned>(i + 1),
             static_cast<unsigned>(app.artifacts.size())
         );
         showMessage(title, app.artifacts[i].relativePath);
+        if (!isArtifactInstalled(app.artifacts[i])) {
+            changedArtifacts.push_back(app.artifacts[i]);
+        }
+    }
+    Serial.printf(
+        "[APP UPDATE] %u of %u file(s) need downloading\n",
+        static_cast<unsigned>(changedArtifacts.size()),
+        static_cast<unsigned>(app.artifacts.size())
+    );
+
+    for (size_t i = 0; i < changedArtifacts.size(); ++i) {
+        char title[48];
+        snprintf(
+            title, sizeof(title), "Downloading %u/%u",
+            static_cast<unsigned>(i + 1),
+            static_cast<unsigned>(changedArtifacts.size())
+        );
+        showMessage(title, changedArtifacts[i].relativePath);
         String failure;
-        if (!downloadArtifact(app.artifacts[i], failure)) {
+        if (!downloadArtifact(changedArtifacts[i], failure)) {
             removeTemporaryFiles(app, manifestTemp);
             showError("Download failed", failure);
             return false;
@@ -1678,7 +1737,7 @@ bool installRelease(AppRelease& app) {
         return false;
     }
 
-    for (const ArtifactDownload& artifact : app.artifacts) {
+    for (const ArtifactDownload& artifact : changedArtifacts) {
         if (!replaceSdFile(
                 temporaryPath(artifact.relativePath),
                 absolutePath(artifact.relativePath))) {

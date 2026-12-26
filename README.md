@@ -45,6 +45,24 @@ DEPLOY/
         paperdoll.bmp
 ```
 
+## Include SD card files
+
+An application that needs files on the SD card can name their folder next to its
+other metadata:
+
+```cpp
+#define CYD_APP_ASSETPATH  "/AR"
+```
+
+Put the files in the matching folder in `DEPLOY`, for example
+`~/Desktop/DEPLOY/AR/puppy/idle.gif`. `--upload` then signs and uploads everything
+in that folder with the application, and App Update restores each file to the same
+place on the SD card. Every file in the folder is published, so keep drafts
+elsewhere. Without `--upload` the files are already in `DEPLOY` and only need to be
+copied to the SD card with the rest.
+
+The website accepts 32 files per release, including the firmware and icon.
+
 ## Publish a release
 
 Add `--upload` to the normal package command. The local Ed25519 private key

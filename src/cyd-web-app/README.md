@@ -56,6 +56,8 @@ an additional request-body limit.
 - `GET index.php?app=paperdoll` — HTML application details and artifact links
 - `GET index.php?action=catalog` — catalog JSON
 - `GET index.php?action=app&id=paperdoll` — application/release JSON
+- `GET index.php?action=app&id=paperdoll&limit=1` — the same with only the newest release,
+  used by App Update because it can only hold a small response
 - `GET index.php?action=manifest&release_id=1` — original stored manifest
 - `GET index.php?action=download&artifact_id=1` — artifact download
 - `POST index.php?action=upload` — signature-authenticated multipart upload

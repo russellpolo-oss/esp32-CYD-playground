@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import fnmatch
 import hashlib
 import json
+import mimetypes
 import os
 from pathlib import Path
 import re
@@ -28,11 +29,21 @@ except ImportError:
 
 
 METADATA_KEYS = ("CYD_APP_NAME", "CYD_APP_VERSION", "CYD_APP_ICON", "CYD_APP_ID")
+OPTIONAL_METADATA_KEYS = ("CYD_APP_ASSETPATH",)
 SUPPORTED_ICON_FORMATS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 APPLICATION_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 SEMANTIC_VERSION_PATTERN = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 WEBSITE_BASE_URL = "https://kangry.com/cyd-apps"
 HTTP_TIMEOUT_SECONDS = 30
+UPLOAD_TIMEOUT_SECONDS = 300
+# Limits of the website (index.php), counting the firmware and icon as artifacts.
+MAX_ARTIFACTS = 32
+MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
+# Older versions of App Update hide releases with more artifacts than this.
+UPDATER_MAX_ARTIFACTS = 16
+MAX_ASSET_PATH_LENGTH = 128
+ASSET_PATH_SEGMENT_PATTERN = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9 ._-]*$")
+IGNORED_ASSET_NAMES = {"thumbs.db", "desktop.ini"}
 SCRIPT_DIRECTORY = Path(__file__).resolve().parent
 RELEASE_SIGNATURE_DOMAIN = b"CYD-RELEASE-V1\x00"
 
@@ -81,13 +92,17 @@ def read_metadata(source_path):
     source = source_path.read_text(encoding="utf-8")
     metadata = {}
 
-    for key in METADATA_KEYS:
+    for key in METADATA_KEYS + OPTIONAL_METADATA_KEYS:
         pattern = re.compile(
             r"^\s*#\s*define\s+" + re.escape(key) +
             r"\s+(\"(?:\\.|[^\"\\])*\")\s*$",
             re.MULTILINE,
         )
         matches = pattern.findall(source)
+        if key in OPTIONAL_METADATA_KEYS and not re.search(
+            r"^\s*#\s*define\s+" + re.escape(key) + r"\b", source, re.MULTILINE
+        ):
+            continue
         if len(matches) != 1:
             detail = "missing" if not matches else "defined more than once"
             raise PackageError(f"Required metadata definition {key} is {detail}.")
@@ -348,6 +363,74 @@ def resolve_icon(icon_value, project_dir):
     except (UnidentifiedImageError, OSError, ValueError) as error:
         raise PackageError(f"Could not read icon {icon_path}: {error}")
     return icon_path
+
+
+def collect_assets(asset_path, deploy_dir):
+    """Return {artifact key: (file, path on the SD card)} for an asset folder."""
+    segments = asset_path.strip("/").split("/")
+    # The SD card root is refused: it holds other apps and the Wi-Fi logins.
+    if not all(ASSET_PATH_SEGMENT_PATTERN.fullmatch(part) for part in segments):
+        raise PackageError(
+            "CYD_APP_ASSETPATH must name a folder on the SD card, such as \"/AR\"."
+        )
+    if segments[0].lower() == "images":
+        raise PackageError("CYD_APP_ASSETPATH must not use the shared images folder.")
+
+    deploy_dir = deploy_dir.resolve()
+    asset_dir = deploy_dir.joinpath(*segments)
+    if not asset_dir.is_dir():
+        raise PackageError(f"Asset folder does not exist: {asset_dir}")
+
+    assets = {}
+    for path in sorted(asset_dir.rglob("*")):
+        if (
+            not path.is_file()
+            or path.name.startswith(".")
+            or path.name.lower() in IGNORED_ASSET_NAMES
+            or path.suffix.lower() == ".part"
+        ):
+            continue
+        relative_path = path.relative_to(deploy_dir)
+        sd_path = relative_path.as_posix()
+        try:
+            path.resolve().relative_to(asset_dir.resolve())
+        except ValueError:
+            raise PackageError(f"Asset is a link to another folder: {sd_path}")
+        if (
+            len(sd_path) > MAX_ASSET_PATH_LENGTH
+            or not all(
+                ASSET_PATH_SEGMENT_PATTERN.fullmatch(part)
+                for part in relative_path.parts
+            )
+        ):
+            raise PackageError(
+                f"Asset name is too long or has unsupported characters: {sd_path}"
+            )
+        size = path.stat().st_size
+        if size == 0 or size > MAX_ARTIFACT_BYTES:
+            raise PackageError(
+                f"Asset must be between 1 byte and "
+                f"{MAX_ARTIFACT_BYTES // (1024 * 1024)} MB: {sd_path}"
+            )
+        # Keys may only contain letters, numbers, underscores, and hyphens.
+        key = "asset_" + re.sub(r"[^A-Za-z0-9_-]", "_", sd_path)
+        if len(key) > 64 or key in assets:
+            key = "asset_" + hashlib.sha256(sd_path.encode("utf-8")).hexdigest()[:32]
+        assets[key] = (path, sd_path)
+
+    if not assets:
+        raise PackageError(f"Asset folder contains no files: {asset_dir}")
+    if len(assets) + 2 > MAX_ARTIFACTS:
+        raise PackageError(
+            f"Too many assets: {len(assets)}. The website accepts "
+            f"{MAX_ARTIFACTS - 2} besides the firmware and icon."
+        )
+    return assets
+
+
+def report_assets(asset_path, assets):
+    total = sum(path.stat().st_size for path, _ in assets.values())
+    print(f"Assets:      {len(assets)} files, {total:,} bytes from {asset_path}")
 
 
 def find_platformio():
@@ -623,13 +706,13 @@ def verify_file_signature(signed_file, digest, signature, description):
 
 
 def create_upload_manifest(metadata, firmware_path, icon_path,
-                           firmware_digest, signature):
+                           firmware_digest, signature, assets):
     app_id = metadata["CYD_APP_ID"]
     firmware_name = f"{app_id}.bin"
     icon_name = f"{app_id}.bmp"
     firmware_size = firmware_path.stat().st_size
     icon_size = icon_path.stat().st_size
-    return {
+    manifest = {
         "format": 1,
         "id": app_id,
         "name": metadata["CYD_APP_NAME"],
@@ -656,6 +739,14 @@ def create_upload_manifest(metadata, firmware_path, icon_path,
             },
         },
     }
+    for key, (path, sd_path) in assets.items():
+        manifest["artifacts"][key] = {
+            "file": path.name,
+            "path": sd_path,
+            "size": path.stat().st_size,
+            "sha256": sha256_file(path),
+        }
+    return manifest
 
 
 def release_signature_payload(manifest):
@@ -671,7 +762,7 @@ def release_signature_payload(manifest):
 
 
 def verify_upload_package(manifest_path, firmware_path, icon_path,
-                          app_id, version):
+                          app_id, version, assets):
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
@@ -686,6 +777,12 @@ def verify_upload_package(manifest_path, firmware_path, icon_path,
         "firmware": (firmware_path, f"{app_id}.bin"),
         "icon": (icon_path, f"{app_id}.bmp"),
     }
+    for key, (path, sd_path) in assets.items():
+        expected_artifacts[key] = (path, path.name)
+        if artifacts.get(key, {}).get("path") != sd_path:
+            raise PackageError(f"Upload manifest has an invalid path for {key}.")
+    if set(artifacts) != set(expected_artifacts):
+        raise PackageError("Upload manifest has unexpected artifacts.")
     for key, (path, expected_filename) in expected_artifacts.items():
         artifact = artifacts.get(key)
         if not isinstance(artifact, dict):
@@ -736,7 +833,12 @@ def build_multipart_body(manifest_text, artifacts, boundary):
         manifest_text.encode("utf-8"),
     )
     for key, path in artifacts.items():
-        content_type = "image/bmp" if key == "icon" else "application/octet-stream"
+        if key == "firmware":
+            content_type = "application/octet-stream"
+        else:
+            content_type = (
+                mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            )
         add_part(
             [
                 f'Content-Disposition: form-data; name="artifact_{key}"; '
@@ -749,15 +851,20 @@ def build_multipart_body(manifest_text, artifacts, boundary):
     return bytes(body)
 
 
-def upload_package(manifest, firmware_path, icon_path):
+def upload_package(manifest, firmware_path, icon_path, assets):
     url = f"{WEBSITE_BASE_URL}/index.php?action=upload"
     boundary = "----CYDPackage" + uuid.uuid4().hex
     manifest_text = json.dumps(manifest, indent=4, ensure_ascii=False)
     body = build_multipart_body(
         manifest_text,
-        {"firmware": firmware_path, "icon": icon_path},
+        {
+            "firmware": firmware_path,
+            "icon": icon_path,
+            **{key: path for key, (path, _) in assets.items()},
+        },
         boundary,
     )
+    print(f"Sending {len(body):,} bytes...")
     request = urllib.request.Request(
         url,
         data=body,
@@ -769,7 +876,7 @@ def upload_package(manifest, firmware_path, icon_path):
     )
 
     try:
-        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+        with urllib.request.urlopen(request, timeout=UPLOAD_TIMEOUT_SECONDS) as response:
             response_body = response.read()
     except urllib.error.HTTPError as error:
         response_body = error.read()
@@ -881,6 +988,18 @@ def main():
         source_path = resolve_source(args.application, project_dir)
         metadata = read_metadata(source_path)
         icon_source = resolve_icon(metadata["CYD_APP_ICON"], project_dir)
+        deploy_dir = Path.home() / "Desktop" / "DEPLOY"
+
+        # Checked before anything is built or the source version is changed.
+        assets = {}
+        asset_path = metadata.get("CYD_APP_ASSETPATH")
+        if asset_path is not None:
+            try:
+                assets = collect_assets(asset_path, deploy_dir)
+            except PackageError as error:
+                if args.upload:
+                    raise
+                print(f"WARNING: {error}", file=sys.stderr)
 
         if args.upload:
             parse_semantic_version(metadata["CYD_APP_VERSION"])
@@ -922,7 +1041,17 @@ def main():
         print("-------------------\n")
         print(f"Application: {metadata['CYD_APP_NAME']}")
         print(f"Version:     {metadata['CYD_APP_VERSION']}")
-        print(f"ID:          {metadata['CYD_APP_ID']}\n")
+        print(f"ID:          {metadata['CYD_APP_ID']}")
+        if assets:
+            report_assets(asset_path, assets)
+            if len(assets) + 2 > UPDATER_MAX_ARTIFACTS:
+                print(
+                    f"WARNING: {len(assets) + 2} files including firmware and icon. "
+                    f"Older App Update versions accept {UPDATER_MAX_ARTIFACTS} "
+                    "and will not list this release.",
+                    file=sys.stderr,
+                )
+        print()
 
         environment, environment_settings = select_environment(
             source_path, project_dir, global_options, environments
@@ -937,7 +1066,6 @@ def main():
             project_dir,
         )
 
-        deploy_dir = Path.home() / "Desktop" / "DEPLOY"
         images_dir = deploy_dir / "images"
         deploy_dir.mkdir(parents=True, exist_ok=True)
         images_dir.mkdir(parents=True, exist_ok=True)
@@ -980,6 +1108,7 @@ def main():
                     staged_icon,
                     firmware_digest,
                     firmware_signature,
+                    assets,
                 )
                 release_payload_path = staging_dir / "release-signature-input.bin"
                 release_payload_path.write_bytes(
@@ -1015,6 +1144,7 @@ def main():
                     staged_icon,
                     app_id,
                     metadata["CYD_APP_VERSION"],
+                    assets,
                 )
                 if validated_release_signature != release_signature:
                     raise PackageError(
@@ -1037,6 +1167,7 @@ def main():
                     manifest,
                     firmware_destination,
                     icon_destination,
+                    assets,
                 )
 
             print("Upload successful.")
