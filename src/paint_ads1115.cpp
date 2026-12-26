@@ -15,7 +15,7 @@
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "Paint_ads1115"
-#define CYD_APP_VERSION    "1.0.2"
+#define CYD_APP_VERSION    "1.0.3"
 #define CYD_APP_ICON       "art/unknown.jpg"
 #define CYD_APP_ID "paint_ads1115"
 
@@ -191,6 +191,10 @@ int framesHeld = 0;
 bool fireDown = false;
 bool paintDown = false;
 bool drawing = false;         // fire was pressed in the drawing area and is still held
+bool cursorVisible = true;    // hidden while drawing by touch
+bool touchDrawing = false;    // the last frame had a touch in the drawing area
+int previousTouchX = 0;
+int previousTouchY = 0;
 bool showingCommands = false; // the side bar shows commands instead of colors
 
 struct Rect {
@@ -961,8 +965,26 @@ void pressSideBar() {
     }
 }
 
-void drawBrush() {
-    fillCanvasCircle(cursorX, cursorY, brushRadius, PALETTE_WIDTH, penColor);
+void drawBrushAt(int x, int y) {
+    fillCanvasCircle(x, y, brushRadius, PALETTE_WIDTH, penColor);
+}
+
+// Draws at a touched point, joined to the previous one while the touch is held.
+void drawTouch(int x, int y) {
+    if (x < PALETTE_WIDTH) {
+        touchDrawing = false;
+        return;
+    }
+    const int fromX = touchDrawing ? previousTouchX : x;
+    const int fromY = touchDrawing ? previousTouchY : y;
+    const int steps = max(abs(x - fromX), abs(y - fromY));
+    for (int i = 1; i < steps; i++) {
+        drawBrushAt(fromX + (x - fromX) * i / steps, fromY + (y - fromY) * i / steps);
+    }
+    drawBrushAt(x, y);
+    previousTouchX = x;
+    previousTouchY = y;
+    touchDrawing = true;
 }
 
 void setup() {
@@ -1007,19 +1029,31 @@ void loop() {
     const bool tapped = input.fireTapped || input.paintTapped;
     if (!input.firePressed) drawing = false;
 
-    const bool messageExpired =
-        messageVisible && (tapped || millis() - messageStart >= MESSAGE_TIME_MS);
+    int touchX = 0;
+    int touchY = 0;
+    const bool touched = readStartupTouch(&touchX, &touchY);
+    if (!touched) touchDrawing = false;
 
-    if (input.moving || tapped || messageExpired) {
+    const bool messageExpired =
+        messageVisible && (tapped || touched || millis() - messageStart >= MESSAGE_TIME_MS);
+
+    if (input.moving || tapped || touched || messageExpired) {
         drawCursor(false);
         if (messageExpired) hideOverlay();
+
+        if (touched) {
+            cursorVisible = false;
+            drawTouch(touchX, touchY);
+        }
+        // Using the joystick or its buttons brings the cursor back.
+        if (input.moving || tapped) cursorVisible = true;
 
         if (input.fireTapped) {
             if (cursorX < PALETTE_WIDTH) {
                 pressSideBar();
             } else {
                 drawing = true;
-                drawBrush();
+                drawBrushAt(cursorX, cursorY);
             }
         }
         if (input.paintTapped) {
@@ -1032,11 +1066,11 @@ void loop() {
             moveCursorOneStep(input);
             if (cursorX >= PALETTE_WIDTH) {
                 showCommands(false);
-                if (drawing) drawBrush();
+                if (drawing) drawBrushAt(cursorX, cursorY);
             }
         }
 
-        drawCursor(true);
+        if (cursorVisible) drawCursor(true);
     }
 
     waitForNextFrame(frameStart);
