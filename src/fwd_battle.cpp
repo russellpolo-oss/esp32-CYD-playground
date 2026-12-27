@@ -61,6 +61,7 @@ const int MAX_SKILL = 99;
 const uint32_t XP_PER_LEVEL = 100;
 const uint32_t MAX_XP = 99999;
 const uint8_t LEVEL_HP_BONUS = 5;
+const uint8_t ALL_MONSTERS_LEVEL = 2;  // the last level with every monster
 const uint8_t MIN_MONSTER_CHOICE = 2;  // levels never leave fewer monsters
 const bool POTION_USES_TURN = true;    // the monster attacks after a potion
 const size_t CSV_MAX_FIELDS = 10;
@@ -1430,8 +1431,8 @@ void dismissCombatMessage() {
     drawCombatScreen();
 }
 
-// Each level after the first takes away the most common monster that is left,
-// until MIN_MONSTER_CHOICE remain. Of two equally common monsters, the one
+// Each level after ALL_MONSTERS_LEVEL takes away the most common monster that
+// is left, until MIN_MONSTER_CHOICE remain. Of two equally common monsters, the one
 // listed first in monsters.csv goes first.
 bool monsterAppears(uint8_t index) {
     uint16_t frequency = monsters[index].frequency;
@@ -1450,7 +1451,7 @@ bool monsterAppears(uint8_t index) {
             ++moreCommon;
         }
     }
-    return moreCommon >= playerLevel() - 1 ||
+    return moreCommon + ALL_MONSTERS_LEVEL >= playerLevel() ||
         moreCommon + MIN_MONSTER_CHOICE >= total;
 }
 
