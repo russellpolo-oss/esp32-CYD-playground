@@ -7,10 +7,10 @@ Super Rare Sword,Extra damage Aginst Dragon,,,d5+1,1000,no,dragon+1
 Epic Sword,Extra damage ,,,d6+2,1350,no,
 Legendory Sword,Never missess,,,d6+6,1753,no,miss=0
 Mythical Sword,"Never misses , extra damage vs cyclops",,,d9+6,2120,no,"miss=0,cyclops+3"
-Secret Sword,,,,d12+7,1 dragon Eye,yes,"miss=0,extra damage on 1/2 health"
-Classic Sword,Near God Level Sword,,,d49+10,"1 cyclopose club, one cyclops eye",yes,"miss=0,+5 extra damage on creature with any damage"
+Secret Sword,,,,d12+7,dragon Eye,yes,"miss=0,extra damage on 1/2 health"
+Classic Sword,Near God Level Sword,,,d49+10,"cyclops club,cyclops eye",yes,"miss=0,+5 extra damage on creature with any damage"
 dragon eye,eye of Dragon ,,,,500,droponly,
-cyclops club,weapon used by cyclops,,,d4+1,600,droponly,misc=0.5
+cyclops club,weapon used by cyclops,,,d4+1,600,droponly,miss=0.5
 cyclops eye,eye of the cyclops,,,,1000,droponly,
 dragon scale,opens door to spcial shop,,,,,droponly,
 cyclops hammer,the hammer of a cyclops,,,d2,,droponly,trade for armor

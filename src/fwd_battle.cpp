@@ -2,8 +2,11 @@
 #include "common.cpp"
 #include "common_touch.cpp"
 #include "common_stats.cpp"
+#include "common_keyboard.h"
+#include "common_sdcard.h"
 #include "fwd_art.h"
 
+#include <SD.h>
 #include <algorithm>
 #include <ctype.h>
 #include <esp_system.h>
@@ -12,6 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <string>
+#include <vector>
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "Fighter Wizard Thief"
@@ -24,7 +29,7 @@ namespace {
 
 const uint8_t NO_CHARACTER = 0xFF;
 const size_t NAME_BUFFER_SIZE = 24;
-const size_t MESSAGE_BUFFER_SIZE = 128;
+const size_t MESSAGE_BUFFER_SIZE = 192;
 const uint16_t SCREEN_BACKGROUND = 0x0841;
 const uint16_t PANEL_BACKGROUND = 0x2104;
 const uint16_t DISABLED_GREY = 0x7BEF;
@@ -45,9 +50,18 @@ const uint8_t MAX_OWNED = 99;
 const uint8_t UNARMED_DIE_SIDES = 3;
 const uint8_t MAX_MONSTERS = 24;
 const uint8_t MAX_DROPS = 6;
+const uint8_t MAX_TRADE_ITEMS = 4;
 const uint8_t HIT_DIE_SIDES = 20;
 const uint8_t PLAYER_BASE_ARMOR = 10;  // armor class with no armor on
 const int THEFT_TARGET = 10;           // a theft must roll more than this
+const uint8_t NORMAL_MISS = 100;  // percent of misses that stay misses
+const uint8_t DEFAULT_EXTRA_DAMAGE = 5;  // "extra damage" with no number
+const uint32_t TRAINING_COST = 10;
+const int MAX_SKILL = 99;
+const uint32_t XP_PER_LEVEL = 100;
+const uint32_t MAX_XP = 99999;
+const uint8_t LEVEL_HP_BONUS = 5;
+const uint8_t MIN_MONSTER_CHOICE = 2;  // levels never leave fewer monsters
 const bool POTION_USES_TURN = true;    // the monster attacks after a potion
 const size_t CSV_MAX_FIELDS = 10;
 const size_t CSV_FIELD_SIZE = 100;
@@ -57,6 +71,14 @@ const uint8_t STORE_LIST_Y = 32;
 const uint16_t STORE_LIST_WIDTH = 276;
 const size_t STORE_LINE_CHARS = 50;
 const char SPELL_CASTER[] = "Wizard";  // the only character sold spells
+const char SPECIAL_STORE_KEY[] = "dragon scale";  // opens the special shop
+const char SAVE_DIRECTORY[] = "/FWD";     // on the SD card
+const char SAVE_EXTENSION[] = ".sav";
+const char SAVE_TEMP_PATH[] = "/FWD/save.tmp";
+const size_t MAX_SAVE_SIZE = 8192;
+const size_t MAX_NAME_LENGTH = 14;  // fits under the picture
+const uint8_t SAVE_ROWS = 7;
+const uint16_t KEY_RELEASE_MS = 60;  // shorter gaps are the same key press
 const uint8_t PROFILE_ROWS = 5;
 const uint8_t PROFILE_PAGE_SIZE = PROFILE_ROWS * 2;
 const uint8_t SKILL_COUNT = 3;
@@ -67,11 +89,14 @@ const char *const SKILL_NAMES[SKILL_COUNT] = {"Magic", "Theft", "Fighting"};
 
 enum class Screen : uint8_t {
     CharacterSelection,
+    LoadGame,
+    NameEntry,
     Explore,
     Store,
     Profile,
     Combat,
     Picker,
+    Training,
     GameOver
 };
 
@@ -91,6 +116,13 @@ struct Button {
     int height;
 };
 
+// Which monsters take a weapon's extra damage
+enum class ExtraDamage : uint8_t {
+    Never,
+    WhenHurt,       // below full HP
+    WhenHalfHealth  // at half HP or less
+};
+
 struct StoreItem {
     char name[32];
     char description[CSV_FIELD_SIZE];
@@ -100,15 +132,32 @@ struct StoreItem {
     uint8_t damageBonus;  // the C in dX+C
     uint32_t price;       // in gold, 0 = cannot be sold back
     bool soldInStore;
+    bool soldInSpecialStore;
+    uint8_t tradeItems[MAX_TRADE_ITEMS];  // its price in the special store
+    uint8_t tradeItemCount;
     bool isSpell;         // known or not known, and can never be sold
+
+    // Read from the "special" column by parseSpecial()
+    uint8_t missPercent;             // miss=0.5 is 50, miss=0 is 0
+    char versusMonster[NAME_BUFFER_SIZE];  // dragon+1
+    uint8_t versusDamage;
+    ExtraDamage extraDamageWhen;     // +5 extra damage on ...
+    uint8_t extraDamage;
+    int8_t skillBonus[SKILL_COUNT];  // theft+5, while the spell is known
+    uint8_t boostDamage;             // +2 damage for 3 turns
+    uint8_t poisonDamage;            // 1 damage for 3 turns
+    uint8_t effectTurns;             // turns for either of the two above
+    char tradeFor[16];               // trade for armor
 };
 
 enum class StoreTab : uint8_t {
     Items,
     Spells,
     Owned,
-    Weapons,  // these two are the lists opened during a battle
-    Potions
+    Special,  // the special store, which has no tabs
+    Weapons,  // these three are the lists opened during a battle
+    Potions,
+    CastSpells
 };
 
 struct Monster {
@@ -120,9 +169,11 @@ struct Monster {
     uint8_t hp;
     uint8_t drops[MAX_DROPS];
     uint8_t dropCount;
+    uint8_t poisonSpell;  // spell a hit applies to the player, or NO_ITEM
     uint8_t artIndex;     // NO_CHARACTER = no image yet
     uint16_t frequency;   // chance compared with the other monsters
     uint32_t gold;
+    uint32_t xp;
 };
 
 struct StoreState {
@@ -142,7 +193,8 @@ struct GameState {
     uint8_t playerHp;
     uint8_t monsterStartingHp;
     uint8_t monsterHp;
-    char playerName[NAME_BUFFER_SIZE];
+    char playerName[NAME_BUFFER_SIZE];  // the character type
+    char characterName[MAX_NAME_LENGTH + 1];  // typed in by the player
     char monsterName[NAME_BUFFER_SIZE];
     char combatMessage[MESSAGE_BUFFER_SIZE];
     uint32_t combatMessageStartedAt;
@@ -151,11 +203,22 @@ struct GameState {
     bool transitionPending;
     Screen transitionTarget;
     uint32_t gold;
+    uint32_t xp;  // also sets the level, see playerLevel()
     uint32_t monsterGold;
     uint8_t owned[MAX_ITEMS];  // how many of each item the player has
     uint8_t weapon;
     uint8_t armor;
     int8_t skills[SKILL_COUNT];  // same order as SKILL_NAMES
+
+    // Effects that last a few turns and end with the battle
+    uint8_t boostDamage;
+    uint8_t boostTurns;
+    uint8_t turnBoost;            // boost for the turn being played
+    uint8_t playerPoisonDamage;
+    uint8_t playerPoisonTurns;
+    uint8_t monsterPoisonDamage;
+    uint8_t monsterPoisonTurns;
+    char turnNote[48];            // extra line for this turn's message
 };
 
 GameState game = {};
@@ -163,6 +226,7 @@ StoreState store = {};
 StoreItem items[MAX_ITEMS];
 uint8_t itemCount = 0;
 uint8_t profilePage = 0;
+char trainingMessage[48];
 uint8_t playableIndices[FWD_COUNT];
 Monster monsters[MAX_MONSTERS];
 uint8_t playableCount = 0;
@@ -327,6 +391,97 @@ void parseDamage(const char *text, uint8_t &dieSides, uint8_t &damageBonus) {
     }
 }
 
+int findSkill(const char *name) {
+    for (uint8_t skill = 0; skill < SKILL_COUNT; ++skill) {
+        if (strcasecmp(name, SKILL_NAMES[skill]) == 0) {
+            return skill;
+        }
+    }
+    return -1;
+}
+
+// Reads the comma separated features of the "special" column:
+//   miss=0.5                      halves the chance to miss, 0 = never misses
+//   dragon+1                      extra damage against one monster
+//   theft+5                       skill bonus while the spell is known
+//   +5 extra damage on ... any damage      monster below full HP
+//   extra damage on 1/2 health             monster at half HP or less
+//   +2 damage for 3 turns         spell that boosts the player's damage
+//   1 damage for 3 turns          spell that poisons
+//   trade for armor               the store swaps it for that item
+void parseSpecial(char *text, StoreItem &item) {
+    item.missPercent = NORMAL_MISS;
+    char *position = nullptr;
+    for (char *part = strtok_r(text, ",", &position); part != nullptr;
+        part = strtok_r(nullptr, ",", &position)) {
+        part = trimText(part);
+        int amount = 0;
+        int turns = 0;
+        char *plus = strrchr(part, '+');
+        if (sscanf(part, "%d damage for %d turns", &amount, &turns) == 2 &&
+            amount > 0 && amount <= 99 && turns > 0 && turns <= 99) {
+            (*part == '+' ? item.boostDamage : item.poisonDamage) = amount;
+            item.effectTurns = turns;
+        } else if (strncasecmp(part, "miss=", 5) == 0) {
+            item.missPercent = constrain(atof(part + 5), 0.0, 1.0) * 100 + 0.5;
+        } else if (strncasecmp(part, "trade for ", 10) == 0) {
+            snprintf(item.tradeFor, sizeof(item.tradeFor), "%s", part + 10);
+        } else if (strstr(part, "extra damage on") != nullptr) {
+            item.extraDamageWhen = strstr(part, "1/2") != nullptr
+                ? ExtraDamage::WhenHalfHealth : ExtraDamage::WhenHurt;
+            amount = atoi(part);
+            item.extraDamage = amount > 0 && amount <= 99
+                ? amount : DEFAULT_EXTRA_DAMAGE;
+        } else if (plus != nullptr && plus != part &&
+            parseNumber(plus + 1) > 0 && parseNumber(plus + 1) <= 99) {
+            amount = parseNumber(plus + 1);
+            *plus = '\0';
+            int skill = findSkill(trimText(part));
+            if (skill >= 0) {
+                item.skillBonus[skill] = amount;
+            } else {
+                snprintf(item.versusMonster, sizeof(item.versusMonster),
+                    "%s", part);
+                item.versusDamage = amount;
+            }
+        } else if (*part != '\0') {
+            Serial.printf("CSV: %s has unknown special: %s\n", item.name,
+                part);
+        }
+    }
+}
+
+uint8_t findItem(const char *name);
+
+// Reads the special store's prices, which are lists of items to trade. Call
+// when all items are loaded. An item needed twice is listed twice.
+void loadTradeItems() {
+    const char *cursor = itemsCsvStart;
+    readCsvRow(cursor, itemsCsvEnd, csvRow);  // header
+    while (readCsvRow(cursor, itemsCsvEnd, csvRow)) {
+        uint8_t index = findItem(csvRow.fields[0]);
+        if (index == NO_ITEM || !items[index].soldInSpecialStore) {
+            continue;
+        }
+        StoreItem &item = items[index];
+        item.tradeItemCount = 0;
+        char *position = nullptr;
+        for (char *name = strtok_r(csvRow.fields[5], ",", &position);
+            name != nullptr; name = strtok_r(nullptr, ",", &position)) {
+            name = trimText(name);
+            uint8_t needed = findItem(name);
+            if (needed == NO_ITEM || item.tradeItemCount == MAX_TRADE_ITEMS) {
+                // Without its full price the item cannot be traded for
+                Serial.printf("CSV: %s has a bad trade item: %s\n", item.name,
+                    name);
+                item.tradeItemCount = 0;
+                break;
+            }
+            item.tradeItems[item.tradeItemCount++] = needed;
+        }
+    }
+}
+
 void loadItems() {
     const char *cursor = itemsCsvStart;
     itemCount = 0;
@@ -339,8 +494,10 @@ void loadItems() {
             Serial.println("CSV: too many items, raise MAX_ITEMS");
             break;
         }
-        // Name, Description, Healing, Armor, Damage, Price, Special Store
+        // Name, Description, Healing, Armor, Damage, Price, Special Store,
+        // Special
         StoreItem &item = items[itemCount++];
+        memset(&item, 0, sizeof(item));
         snprintf(item.name, sizeof(item.name), "%s", csvRow.fields[0]);
         snprintf(item.description, sizeof(item.description), "%s",
             csvRow.fields[1]);
@@ -351,8 +508,10 @@ void loadItems() {
         // "yes" is sold only by the special store, "droponly" by no store
         item.soldInStore = item.price > 0 &&
             strcasecmp(csvRow.fields[6], "no") == 0;
-        item.isSpell = false;
+        item.soldInSpecialStore = strcasecmp(csvRow.fields[6], "yes") == 0;
+        parseSpecial(csvRow.fields[7], item);
     }
+    loadTradeItems();
     Serial.printf("CSV: %u items\n", static_cast<unsigned>(itemCount));
 }
 
@@ -374,11 +533,11 @@ void loadSpells() {
         snprintf(spell.name, sizeof(spell.name), "%s", csvRow.fields[0]);
         parseDamage(csvRow.fields[1], spell.dieSides, spell.damageBonus);
         spell.price = parseNumber(csvRow.fields[2]);
-        // The special feature is only shown; its effect is not implemented
         snprintf(spell.description, sizeof(spell.description), "%s",
             csvRow.fields[3]);
         spell.soldInStore = spell.price > 0;
         spell.isSpell = true;
+        parseSpecial(csvRow.fields[3], spell);
     }
 }
 
@@ -393,6 +552,11 @@ uint8_t findItem(const char *name) {
         }
     }
     return NO_ITEM;
+}
+
+bool specialStoreUnlocked() {
+    uint8_t key = findItem(SPECIAL_STORE_KEY);
+    return key != NO_ITEM && game.owned[key] > 0;
 }
 
 void equipItem(uint8_t index) {
@@ -414,11 +578,10 @@ void parseSkills(char *text) {
         char name[16] = "";
         bool known = false;
         if (sscanf(part, "%d %15s", &value, name) == 2) {
-            for (uint8_t skill = 0; skill < SKILL_COUNT; ++skill) {
-                if (strcasecmp(name, SKILL_NAMES[skill]) == 0) {
-                    game.skills[skill] = constrain(value, -99, 99);
-                    known = true;
-                }
+            int skill = findSkill(name);
+            if (skill >= 0) {
+                game.skills[skill] = constrain(value, -MAX_SKILL, MAX_SKILL);
+                known = true;
             }
         }
         if (!known) {
@@ -467,11 +630,36 @@ uint8_t characterStartingHp(uint8_t index) {
     return hp > 0 ? hp : readCharacterMetadata(index).startingHp;
 }
 
-uint8_t findMonsterArt(const char *name) {
+// Total skill bonus from the spells the player knows.
+int spellSkillBonus(uint8_t skill) {
+    int bonus = 0;
+    for (uint8_t index = 0; index < itemCount; ++index) {
+        if (items[index].isSpell && game.owned[index] > 0) {
+            bonus += items[index].skillBonus[skill];
+        }
+    }
+    return bonus;
+}
+
+int playerSkill(uint8_t skill) {
+    return game.skills[skill] + spellSkillBonus(skill);
+}
+
+// Writes a skill as "+1", or "+1 (+5 spell)" when a spell adds to it.
+void formatSkill(char *text, size_t capacity, uint8_t skill) {
+    int value = game.skills[skill];
+    int length = snprintf(text, capacity, value == 0 ? "%d" : "%+d", value);
+    int bonus = spellSkillBonus(skill);
+    if (bonus != 0) {
+        snprintf(text + length, capacity - length, " (%+d spell)", bonus);
+    }
+}
+
+uint8_t findArt(const char *name, bool player) {
     char artName[NAME_BUFFER_SIZE];
     for (uint8_t index = 0; index < FWD_COUNT; ++index) {
         copyCharacterName(index, artName, sizeof(artName));
-        if (!readCharacterMetadata(index).player &&
+        if (readCharacterMetadata(index).player == player &&
             strcasecmp(artName, name) == 0) {
             return index;
         }
@@ -501,9 +689,17 @@ void loadMonsters() {
         monster.armor = std::min<uint32_t>(255, parseNumber(csvRow.fields[3]));
         monster.hp = constrain(parseNumber(csvRow.fields[4]), 1, 255);
         monster.gold = parseNumber(csvRow.fields[6]);
+        monster.xp = std::min(MAX_XP, parseNumber(csvRow.fields[7]));
         monster.frequency =
             std::min<uint32_t>(1000, parseNumber(csvRow.fields[9]));
-        monster.artIndex = findMonsterArt(monster.name);
+        monster.artIndex = findArt(monster.name, false);
+
+        // Notes are ignored unless they name a poison spell
+        monster.poisonSpell = findItem(csvRow.fields[8]);
+        if (monster.poisonSpell != NO_ITEM &&
+            items[monster.poisonSpell].poisonDamage == 0) {
+            monster.poisonSpell = NO_ITEM;
+        }
 
         char *position = nullptr;
         for (char *name = strtok_r(csvRow.fields[5], ",", &position);
@@ -614,26 +810,53 @@ void drawButton(const Button &button, const char *label, uint16_t fillColor,
         button.y + (button.height - 8) / 2, 1, textColor);
 }
 
+// EXPLORE and SHOP get narrower to make room for SPECIAL SHOP.
 Button exploreButton() {
-    Button button = {8, 198, 96, 30};
+    Button button = {8, 176, specialStoreUnlocked() ? 96 : 148, 28};
     return button;
 }
 
 Button shopButton() {
-    Button button = {112, 198, 96, 30};
+    Button button = {164, 176, 148, 28};
+    if (specialStoreUnlocked()) {
+        button.x = 112;
+        button.width = 96;
+    }
     return button;
 }
 
+const Button SPECIAL_SHOP_BUTTON = {216, 176, 96, 28};  // once unlocked
+
 Button profileButton() {
-    Button button = {216, 198, 96, 30};
+    Button button = {8, 208, 96, 28};
     return button;
 }
+
+Button trainingButton() {
+    Button button = {112, 208, 96, 28};
+    return button;
+}
+
+const Button SAVE_BUTTON = {216, 208, 96, 28};
+const Button LOAD_GAME_BUTTON = {196, 206, 116, 30};
 
 const Button ATTACK_BUTTON = {6, 160, 100, 34};
 const Button WEAPON_BUTTON = {110, 160, 100, 34};
 const Button POTION_BUTTON = {214, 160, 100, 34};
-const Button ROB_BUTTON = {58, 200, 100, 34};
-const Button RUN_BUTTON = {162, 200, 100, 34};
+const Button CAST_BUTTON = {110, 200, 100, 34};  // spell casters only
+
+// ROB and RUN move apart to make room for CAST SPELL.
+Button robButton() {
+    int x = playerCastsSpells() ? 6 : 58;
+    Button button = {x, 200, 100, 34};
+    return button;
+}
+
+Button runButton() {
+    int x = playerCastsSpells() ? 214 : 162;
+    Button button = {x, 200, 100, 34};
+    return button;
+}
 
 Button playAgainButton() {
     Button button = {80, 177, 160, 34};
@@ -677,15 +900,17 @@ void drawCharacterSelectionScreen() {
         drawTextCenteredInCell(hpText, cardLeft, cardWidth, 174, 1,
             ILI9341_WHITE);
     }
-    drawCenteredText("Tap a character to begin", 218, 1, ILI9341_WHITE);
+    drawTextCenteredInCell("Tap a character to begin", 8, 180, 218, 1,
+        ILI9341_WHITE);
+    drawButton(LOAD_GAME_BUTTON, "LOAD GAME", PLAYER_GREEN, ILI9341_BLACK);
 }
 
 void drawExploreScreen() {
     tft.fillScreen(SCREEN_BACKGROUND);
-    drawCenteredText("EXPLORE / SHOP", 10, 2, ILI9341_WHITE);
-    tft.drawRect(76, 35, 168, 150, ACCENT_CYAN);
-    drawCharacterInArea(game.playerIndex, 84, 40, 152, 132);
-    drawTextCenteredInCell(game.playerName, 76, 168, 153, 2,
+    drawCenteredText("EXPLORE / SHOP", 6, 2, ILI9341_WHITE);
+    tft.drawRect(76, 27, 168, 144, ACCENT_CYAN);
+    drawCharacterInArea(game.playerIndex, 84, 30, 152, 108);
+    drawTextCenteredInCell(game.characterName, 76, 168, 141, 2,
         ILI9341_WHITE);
 
     char hpText[32];
@@ -693,11 +918,18 @@ void drawExploreScreen() {
         static_cast<unsigned>(game.playerHp),
         static_cast<unsigned>(game.playerStartingHp),
         static_cast<unsigned long>(game.gold));
-    drawTextCenteredInCell(hpText, 76, 168, 176, 1, ILI9341_WHITE);
+    drawTextCenteredInCell(hpText, 76, 168, 160, 1, ILI9341_WHITE);
 
     drawButton(exploreButton(), "EXPLORE", PLAYER_GREEN, ILI9341_BLACK);
     drawButton(shopButton(), "SHOP", PLAYER_GREEN, ILI9341_BLACK);
+    if (specialStoreUnlocked()) {
+        drawButton(SPECIAL_SHOP_BUTTON, "SPECIAL SHOP", ACCENT_CYAN,
+            ILI9341_BLACK);
+    }
     drawButton(profileButton(), "PROFILE", PLAYER_GREEN, ILI9341_BLACK);
+    drawButton(trainingButton(), "SKILLS TRAINING", PLAYER_GREEN,
+        ILI9341_BLACK);
+    drawButton(SAVE_BUTTON, "SAVE", PLAYER_GREEN, ILI9341_BLACK);
 }
 
 uint16_t hpColor(uint8_t currentHp, uint8_t startingHp) {
@@ -744,7 +976,7 @@ void formatDamage(char *text, size_t capacity, uint8_t dieSides,
 
 void drawCurrentWeapon() {
     char damage[12];
-    char text[64];
+    char text[96];
     if (game.weapon == NO_ITEM) {
         formatDamage(damage, sizeof(damage), UNARMED_DIE_SIDES, 0);
     } else {
@@ -752,8 +984,15 @@ void drawCurrentWeapon() {
             items[game.weapon].damageBonus);
     }
     bool spell = game.weapon != NO_ITEM && items[game.weapon].isSpell;
-    snprintf(text, sizeof(text), "%s: %s (%s)", spell ? "Spell" : "Weapon",
+    int length = snprintf(text, sizeof(text), "%s: %.22s (%s)",
+        spell ? "Spell" : "Weapon",
         game.weapon == NO_ITEM ? "none" : items[game.weapon].name, damage);
+    if (game.boostTurns > 0) {
+        snprintf(text + length, sizeof(text) - length, " +%u, %u %s",
+            static_cast<unsigned>(game.boostDamage),
+            static_cast<unsigned>(game.boostTurns),
+            game.boostTurns == 1 ? "turn" : "turns");
+    }
     drawCenteredText(text, 146, 1, ACCENT_CYAN);
 }
 
@@ -800,8 +1039,11 @@ void drawCombatScreen() {
     drawButton(ATTACK_BUTTON, "ATTACK", 0xA145, ILI9341_WHITE);
     drawButton(WEAPON_BUTTON, "CHANGE WEAPON", 0xA145, ILI9341_WHITE);
     drawButton(POTION_BUTTON, "USE POTION", 0xA145, ILI9341_WHITE);
-    drawButton(ROB_BUTTON, "ROB", 0xA145, ILI9341_WHITE);
-    drawButton(RUN_BUTTON, "RUN", 0xA145, ILI9341_WHITE);
+    drawButton(robButton(), "ROB", 0xA145, ILI9341_WHITE);
+    drawButton(runButton(), "RUN", 0xA145, ILI9341_WHITE);
+    if (playerCastsSpells()) {
+        drawButton(CAST_BUTTON, "CAST SPELL", 0xA145, ILI9341_WHITE);
+    }
 }
 
 void drawGameOverScreen() {
@@ -816,14 +1058,23 @@ void drawGameOverScreen() {
         ILI9341_BLACK);
 }
 
+void drawLoadScreen();
+void drawNameScreen();
 void drawStoreScreen();
 void drawProfileScreen();
 void drawPickerScreen();
+void drawTrainingScreen();
 
 void drawCurrentScreen() {
     switch (game.screen) {
         case Screen::CharacterSelection:
             drawCharacterSelectionScreen();
+            break;
+        case Screen::LoadGame:
+            drawLoadScreen();
+            break;
+        case Screen::NameEntry:
+            drawNameScreen();
             break;
         case Screen::Explore:
             drawExploreScreen();
@@ -839,6 +1090,9 @@ void drawCurrentScreen() {
             break;
         case Screen::Picker:
             drawPickerScreen();
+            break;
+        case Screen::Training:
+            drawTrainingScreen();
             break;
         case Screen::GameOver:
             drawGameOverScreen();
@@ -876,7 +1130,42 @@ uint8_t rollDamage(uint8_t dieSides, uint8_t damageBonus) {
 // Spells use the magic skill, everything else uses the fighting skill.
 int playerHitBonus() {
     bool spell = game.weapon != NO_ITEM && items[game.weapon].isSpell;
-    return game.skills[spell ? SKILL_MAGIC : SKILL_FIGHTING];
+    return playerSkill(spell ? SKILL_MAGIC : SKILL_FIGHTING);
+}
+
+// A weapon's "miss" value scales the chance to miss: with miss=0.5 half of the
+// attacks that would have missed hit instead, with miss=0 all of them do.
+bool playerAttackHits() {
+    if (attackHits(playerHitBonus(), monsters[game.monsterIndex].armor)) {
+        return true;
+    }
+    uint8_t missPercent = game.weapon == NO_ITEM
+        ? NORMAL_MISS : items[game.weapon].missPercent;
+    bool hit = missPercent < NORMAL_MISS && randomBelow(100) >= missPercent;
+    if (hit) {
+        Serial.println("Attack: the weapon's miss value turns it into a hit");
+    }
+    return hit;
+}
+
+// Damage added by the weapon's special features and by a boost spell.
+int bonusDamage() {
+    int bonus = game.turnBoost;
+    if (game.weapon == NO_ITEM) {
+        return bonus;
+    }
+    const StoreItem &weapon = items[game.weapon];
+    if (weapon.versusDamage > 0 &&
+        strcasecmp(weapon.versusMonster, game.monsterName) == 0) {
+        bonus += weapon.versusDamage;
+    }
+    if ((weapon.extraDamageWhen == ExtraDamage::WhenHurt &&
+            game.monsterHp < game.monsterStartingHp) ||
+        (weapon.extraDamageWhen == ExtraDamage::WhenHalfHealth &&
+            game.monsterHp * 2 <= game.monsterStartingHp)) {
+        bonus += weapon.extraDamage;
+    }
+    return bonus;
 }
 
 uint8_t rollPlayerDamage() {
@@ -910,17 +1199,38 @@ void showCombatMessage(const char *message, bool counterattackPending,
 void performMonsterCounterattack();
 void dismissCombatMessage();
 
-// Gives the player the monster's gold and one of the items it can drop.
+// Level 1 starts at 0 XP, level 2 at 100 XP, level 3 at 200 XP and so on.
+uint32_t playerLevel() {
+    return 1 + game.xp / XP_PER_LEVEL;
+}
+
+// Returns true if the player reached a new level, which raises their HP and
+// heals them completely.
+bool gainXp(uint32_t xp) {
+    uint32_t oldLevel = playerLevel();
+    game.xp = std::min(MAX_XP, game.xp + xp);
+    uint32_t levels = playerLevel() - oldLevel;
+    if (levels == 0) {
+        return false;
+    }
+    game.playerStartingHp = std::min<uint32_t>(255,
+        game.playerStartingHp + levels * LEVEL_HP_BONUS);
+    game.playerHp = game.playerStartingHp;
+    return true;
+}
+
+// Gives the player the monster's XP and gold, and one of the items it can drop.
 void defeatMonster() {
     const Monster &monster = monsters[game.monsterIndex];
     char message[MESSAGE_BUFFER_SIZE];
     int length = snprintf(message, sizeof(message), "%s defeated!",
         game.monsterName);
+    length += snprintf(message + length, sizeof(message) - length,
+        "\nYou get %lu XP", static_cast<unsigned long>(monster.xp));
     if (game.monsterGold > 0) {
         game.gold += game.monsterGold;
         length += snprintf(message + length, sizeof(message) - length,
-            "\nYou get %lu gold",
-            static_cast<unsigned long>(game.monsterGold));
+            " and %lu gold", static_cast<unsigned long>(game.monsterGold));
         game.monsterGold = 0;
     }
     if (monster.dropCount > 0) {
@@ -928,16 +1238,57 @@ void defeatMonster() {
         if (game.owned[item] < MAX_OWNED) {
             ++game.owned[item];
         }
-        snprintf(message + length, sizeof(message) - length,
+        length += snprintf(message + length, sizeof(message) - length,
             "\nIt dropped: %s", items[item].name);
+    }
+    if (gainXp(monster.xp)) {
+        snprintf(message + length, sizeof(message) - length,
+            "\nLEVEL %lu! You now have %u HP",
+            static_cast<unsigned long>(playerLevel()),
+            static_cast<unsigned>(game.playerHp));
     }
     showCombatMessage(message, false, true, Screen::Explore);
 }
 
-void performPlayerAttack() {
+// Call once before every action that uses the player's turn. Returns true if
+// poison finished the monster, in which case the action does not happen.
+bool startPlayerTurn() {
+    game.turnNote[0] = '\0';
+    game.turnBoost = 0;
+    if (game.boostTurns > 0) {
+        --game.boostTurns;
+        game.turnBoost = game.boostDamage;
+    }
+    if (game.monsterPoisonTurns > 0) {
+        --game.monsterPoisonTurns;
+        game.monsterHp = applyDamage(game.monsterHp,
+            game.monsterPoisonDamage);
+        snprintf(game.turnNote, sizeof(game.turnNote),
+            "Poison hurts %s for %u HP", game.monsterName,
+            static_cast<unsigned>(game.monsterPoisonDamage));
+        if (game.monsterHp == 0) {
+            defeatMonster();
+            return true;
+        }
+    }
+    return false;
+}
+
+// Shows what the player did, then lets the monster attack.
+void finishPlayerTurn(const char *action) {
     char message[MESSAGE_BUFFER_SIZE];
-    if (attackHits(playerHitBonus(), monsters[game.monsterIndex].armor)) {
-        uint8_t damage = rollPlayerDamage();
+    snprintf(message, sizeof(message), "%s%s%s", action,
+        game.turnNote[0] != '\0' ? "\n" : "", game.turnNote);
+    showCombatMessage(message, true, false, Screen::Combat);
+}
+
+void performPlayerAttack() {
+    if (startPlayerTurn()) {
+        return;
+    }
+    char message[MESSAGE_BUFFER_SIZE];
+    if (playerAttackHits()) {
+        uint8_t damage = std::min(255, rollPlayerDamage() + bonusDamage());
         game.monsterHp = applyDamage(game.monsterHp, damage);
         if (game.monsterHp == 0) {
             defeatMonster();
@@ -949,7 +1300,41 @@ void performPlayerAttack() {
     } else {
         snprintf(message, sizeof(message), "%s misses!", game.playerName);
     }
-    showCombatMessage(message, true, false, Screen::Combat);
+    finishPlayerTurn(message);
+}
+
+// Casts a spell that boosts the player's damage or poisons the monster.
+void castSpell(uint8_t index) {
+    if (startPlayerTurn()) {
+        return;
+    }
+    const StoreItem &spell = items[index];
+    char message[MESSAGE_BUFFER_SIZE];
+    int length = snprintf(message, sizeof(message), "%s casts %s",
+        game.playerName, spell.name);
+    if (spell.boostDamage > 0) {
+        game.boostDamage = spell.boostDamage;
+        game.boostTurns = spell.effectTurns;
+        snprintf(message + length, sizeof(message) - length,
+            "\n+%u damage for %u turns",
+            static_cast<unsigned>(spell.boostDamage),
+            static_cast<unsigned>(spell.effectTurns));
+    } else {
+        // The first turn's damage is now, unless older poison just did it
+        if (game.turnNote[0] == '\0') {
+            game.monsterHp = applyDamage(game.monsterHp, spell.poisonDamage);
+            snprintf(game.turnNote, sizeof(game.turnNote),
+                "Poison hurts %s for %u HP", game.monsterName,
+                static_cast<unsigned>(spell.poisonDamage));
+        }
+        game.monsterPoisonDamage = spell.poisonDamage;
+        game.monsterPoisonTurns = spell.effectTurns - 1;
+        if (game.monsterHp == 0) {
+            defeatMonster();
+            return;
+        }
+    }
+    finishPlayerTurn(message);
 }
 
 // Tries to steal half of the monster's gold. Either way the monster attacks.
@@ -961,8 +1346,11 @@ void performTheft() {
         showCombatMessage(message, false, false, Screen::Combat);
         return;
     }
+    if (startPlayerTurn()) {
+        return;
+    }
     int roll = rollDie(HIT_DIE_SIDES);
-    int skill = game.skills[SKILL_THEFT];
+    int skill = playerSkill(SKILL_THEFT);
     Serial.printf("Theft: rolled %d%+d, needs more than %d\n", roll, skill,
         THEFT_TARGET);
     if (roll + skill > THEFT_TARGET) {
@@ -975,26 +1363,53 @@ void performTheft() {
         snprintf(message, sizeof(message), "%s fails to steal any gold",
             game.playerName);
     }
-    showCombatMessage(message, true, false, Screen::Combat);
+    finishPlayerTurn(message);
 }
 
+// Poison hurts first, then the monster attacks. Poison does its damage at
+// most once per turn, and a new hit makes it last its full time again.
 void performMonsterCounterattack() {
     const Monster &monster = monsters[game.monsterIndex];
-    char message[MESSAGE_BUFFER_SIZE];
-    if (attackHits(monster.attack, playerArmor())) {
-        uint8_t damage = rollDamage(monster.dieSides, monster.damageBonus);
-        game.playerHp = applyDamage(game.playerHp, damage);
-        if (game.playerHp == 0) {
-            snprintf(message, sizeof(message), "%s was defeated by %s!",
-                game.playerName, game.monsterName);
-            showCombatMessage(message, false, true, Screen::GameOver);
-            return;
+    char message[MESSAGE_BUFFER_SIZE] = "";
+    int length = 0;
+    uint8_t poisonDamage = 0;
+    if (game.playerPoisonTurns > 0) {
+        --game.playerPoisonTurns;
+        poisonDamage = game.playerPoisonDamage;
+        game.playerHp = applyDamage(game.playerHp, poisonDamage);
+    }
+    if (game.playerHp > 0) {
+        if (attackHits(monster.attack, playerArmor())) {
+            uint8_t damage = rollDamage(monster.dieSides,
+                monster.damageBonus);
+            game.playerHp = applyDamage(game.playerHp, damage);
+            length = snprintf(message, sizeof(message),
+                "%s hits %s for %u HP!", game.monsterName, game.playerName,
+                static_cast<unsigned>(damage));
+            if (monster.poisonSpell != NO_ITEM) {
+                const StoreItem &poison = items[monster.poisonSpell];
+                game.playerPoisonDamage = poison.poisonDamage;
+                game.playerPoisonTurns = poison.effectTurns - 1;
+                if (poisonDamage == 0) {
+                    poisonDamage = poison.poisonDamage;
+                    game.playerHp = applyDamage(game.playerHp, poisonDamage);
+                }
+            }
+        } else {
+            length = snprintf(message, sizeof(message), "%s misses!",
+                game.monsterName);
         }
-        snprintf(message, sizeof(message), "%s hits %s for %u HP!",
-            game.monsterName, game.playerName,
-            static_cast<unsigned>(damage));
-    } else {
-        snprintf(message, sizeof(message), "%s misses!", game.monsterName);
+    }
+    if (game.playerHp == 0) {
+        snprintf(message, sizeof(message), "%s was defeated by %s!",
+            game.playerName, game.monsterName);
+        showCombatMessage(message, false, true, Screen::GameOver);
+        return;
+    }
+    if (poisonDamage > 0) {
+        snprintf(message + length, sizeof(message) - length,
+            "\nPoison hurts %s for %u HP", game.playerName,
+            static_cast<unsigned>(poisonDamage));
     }
     showCombatMessage(message, false, false, Screen::Combat);
 }
@@ -1015,20 +1430,48 @@ void dismissCombatMessage() {
     drawCombatScreen();
 }
 
+// Each level after the first takes away the most common monster that is left,
+// until MIN_MONSTER_CHOICE remain. Of two equally common monsters, the one
+// listed first in monsters.csv goes first.
+bool monsterAppears(uint8_t index) {
+    uint16_t frequency = monsters[index].frequency;
+    if (frequency == 0) {
+        return false;
+    }
+    uint32_t total = 0;
+    uint32_t moreCommon = 0;
+    for (uint8_t other = 0; other < monsterCount; ++other) {
+        uint16_t otherFrequency = monsters[other].frequency;
+        if (otherFrequency > 0) {
+            ++total;
+        }
+        if (otherFrequency > frequency ||
+            (otherFrequency == frequency && other < index)) {
+            ++moreCommon;
+        }
+    }
+    return moreCommon >= playerLevel() - 1 ||
+        moreCommon + MIN_MONSTER_CHOICE >= total;
+}
+
 // Picks a monster by frequency: one with frequency 50 is met ten times as
 // often as one with frequency 5. The total does not have to be 100.
 uint8_t chooseMonster() {
     uint32_t total = 0;
     for (uint8_t index = 0; index < monsterCount; ++index) {
-        total += monsters[index].frequency;
+        if (monsterAppears(index)) {
+            total += monsters[index].frequency;
+        }
     }
     if (total == 0) {
         return NO_CHARACTER;
     }
     uint32_t pick = randomBelow(total);
     uint8_t index = 0;
-    while (pick >= monsters[index].frequency) {
-        pick -= monsters[index].frequency;
+    while (!monsterAppears(index) || pick >= monsters[index].frequency) {
+        if (monsterAppears(index)) {
+            pick -= monsters[index].frequency;
+        }
         ++index;
     }
     return index;
@@ -1045,6 +1488,9 @@ void startEncounter() {
     game.monsterHp = monster.hp;
     game.monsterGold = monster.gold;
     snprintf(game.monsterName, sizeof(game.monsterName), "%s", monster.name);
+    game.boostTurns = 0;
+    game.playerPoisonTurns = 0;
+    game.monsterPoisonTurns = 0;
     game.combatMessageActive = false;
     game.counterattackPending = false;
     game.transitionPending = false;
@@ -1059,14 +1505,21 @@ void selectPlayerCharacter(uint8_t slot) {
     game.playerIndex = playableIndices[slot];
     game.playerStartingHp = characterStartingHp(game.playerIndex);
     game.playerHp = game.playerStartingHp;
+    game.xp = 0;
     copyCharacterName(game.playerIndex, game.playerName,
         sizeof(game.playerName));
     givePlayerStartingItems();
-    game.screen = Screen::Explore;
+    game.screen = Screen::NameEntry;
     drawCurrentScreen();
 }
 
+void openLoadScreen();
+
 void handleCharacterSelectionTouch(int x, int y) {
+    if (pointInButton(x, y, LOAD_GAME_BUTTON)) {
+        openLoadScreen();
+        return;
+    }
     if (playableCount == 0 || y < CHARACTER_CELL_TOP ||
         y >= CHARACTER_CELL_BOTTOM) {
         return;
@@ -1100,10 +1553,14 @@ bool isListed(uint8_t index) {
             return item.soldInStore && item.isSpell;
         case StoreTab::Owned:
             return game.owned[index] > 0;
+        case StoreTab::Special:
+            return item.soldInSpecialStore;
         case StoreTab::Weapons:
             return game.owned[index] > 0 && item.dieSides > 0;
         case StoreTab::Potions:
             return game.owned[index] > 0 && item.healing > 0;
+        case StoreTab::CastSpells:
+            return game.owned[index] > 0 && item.effectTurns > 0;
     }
     return false;
 }
@@ -1124,6 +1581,69 @@ void buildStoreList() {
     }
 }
 
+// The item the store swaps this one for, or NO_ITEM. "trade for armor" on the
+// cyclops hammer means the item named "armor" or, failing that, the one named
+// "cyclops armor".
+uint8_t findTrade(uint8_t index) {
+    const StoreItem &item = items[index];
+    if (item.tradeFor[0] == '\0') {
+        return NO_ITEM;
+    }
+    uint8_t trade = findItem(item.tradeFor);
+    if (trade == NO_ITEM) {
+        char name[48];
+        int firstWord = strcspn(item.name, " ");
+        snprintf(name, sizeof(name), "%.*s %s", firstWord, item.name,
+            item.tradeFor);
+        trade = findItem(name);
+    }
+    return trade;
+}
+
+// True if the player has the trade item at this position in the item's price.
+// The second of two equal trade items needs the player to have two of them.
+bool hasTradeItem(const StoreItem &item, uint8_t position) {
+    uint8_t needed = item.tradeItems[position];
+    uint8_t count = 1;
+    for (uint8_t other = 0; other < position; ++other) {
+        if (item.tradeItems[other] == needed) {
+            ++count;
+        }
+    }
+    return game.owned[needed] >= count;
+}
+
+uint8_t countTradeItemsHeld(const StoreItem &item) {
+    uint8_t held = 0;
+    for (uint8_t position = 0; position < item.tradeItemCount; ++position) {
+        if (hasTradeItem(item, position)) {
+            ++held;
+        }
+    }
+    return held;
+}
+
+bool canTradeFor(const StoreItem &item) {
+    return item.tradeItemCount > 0 &&
+        countTradeItemsHeld(item) == item.tradeItemCount;
+}
+
+// Lists the trade items after a label. Can list only the ones still missing.
+void formatTradeItems(char *text, size_t capacity, const char *label,
+    const StoreItem &item, bool missingOnly) {
+    size_t length = snprintf(text, capacity, "%s", label);
+    const char *separator = " ";
+    for (uint8_t position = 0; position < item.tradeItemCount &&
+        length < capacity; ++position) {
+        if (missingOnly && hasTradeItem(item, position)) {
+            continue;
+        }
+        length += snprintf(text + length, capacity - length, "%s%s",
+            separator, items[item.tradeItems[position]].name);
+        separator = ", ";
+    }
+}
+
 void drawStoreTab(const Button &button, const char *label, StoreTab tab) {
     bool active = store.tab == tab;
     drawButton(button, label, active ? ACCENT_CYAN : PANEL_BACKGROUND,
@@ -1132,10 +1652,17 @@ void drawStoreTab(const Button &button, const char *label, StoreTab tab) {
 
 void drawStoreHeader() {
     tft.fillRect(0, 0, SCREEN_WIDTH, 30, SCREEN_BACKGROUND);
-    drawStoreTab(BUY_TAB, "BUY", StoreTab::Items);
-    drawStoreTab(OWNED_TAB, "MY ITEMS", StoreTab::Owned);
-    if (playerCastsSpells()) {
-        drawStoreTab(SPELLS_TAB, "SPELLS", StoreTab::Spells);
+    if (store.tab == StoreTab::Special) {
+        tft.setTextSize(2);
+        tft.setTextColor(ACCENT_CYAN);
+        tft.setCursor(8, 8);
+        tft.print("SPECIAL SHOP");
+    } else {
+        drawStoreTab(BUY_TAB, "BUY", StoreTab::Items);
+        drawStoreTab(OWNED_TAB, "MY ITEMS", StoreTab::Owned);
+        if (playerCastsSpells()) {
+            drawStoreTab(SPELLS_TAB, "SPELLS", StoreTab::Spells);
+        }
     }
     tft.setTextSize(1);
     tft.setTextColor(ILI9341_YELLOW);
@@ -1158,6 +1685,8 @@ void drawStoreList() {
             text = "You have no weapons";
         } else if (store.tab == StoreTab::Potions) {
             text = "You have no potions";
+        } else if (store.tab == StoreTab::CastSpells) {
+            text = "You have no spells to cast";
         }
         drawCenteredText(text, 84, 1, ILI9341_WHITE);
         return;
@@ -1176,7 +1705,7 @@ void drawStoreList() {
         tft.setCursor(10, y + 7);
         tft.print(item.name);
 
-        char detail[24] = "";
+        char detail[32] = "";
         if (store.tab == StoreTab::Owned) {
             bool equipped = index == game.weapon || index == game.armor;
             const char *prefix = equipped ? "equipped  " : "";
@@ -1196,6 +1725,18 @@ void drawStoreList() {
             snprintf(detail, sizeof(detail), "heals %u HP  x%u",
                 static_cast<unsigned>(item.healing),
                 static_cast<unsigned>(game.owned[index]));
+        } else if (store.tab == StoreTab::CastSpells) {
+            snprintf(detail, sizeof(detail), "%s%u damage, %u turns",
+                item.boostDamage > 0 ? "+" : "", static_cast<unsigned>(
+                    std::max(item.boostDamage, item.poisonDamage)),
+                static_cast<unsigned>(item.effectTurns));
+        } else if (store.tab == StoreTab::Special) {
+            snprintf(detail, sizeof(detail), "you have %u of %u",
+                static_cast<unsigned>(countTradeItemsHeld(item)),
+                static_cast<unsigned>(item.tradeItemCount));
+            if (!selected && !canTradeFor(item)) {
+                tft.setTextColor(DISABLED_GREY);
+            }
         } else if (item.isSpell && game.owned[index] > 0) {
             snprintf(detail, sizeof(detail), "known");
         } else {
@@ -1276,6 +1817,20 @@ void drawStoreDetails() {
         tft.printf("Heals %u HP  ", static_cast<unsigned>(item.healing));
     }
 
+    if (store.tab == StoreTab::Special) {
+        tft.printf("You own %u",
+            static_cast<unsigned>(game.owned[store.selected]));
+        if (store.message[0] == '\0') {
+            char text[STORE_LINE_CHARS + 1];
+            formatTradeItems(text, sizeof(text), "Trade for:", item, false);
+            tft.setTextColor(ILI9341_YELLOW);
+            tft.setCursor(8, 190);
+            tft.print(text);
+        }
+        drawButton(STORE_TRADE, "TRADE",
+            canTradeFor(item) ? PLAYER_GREEN : DISABLED_GREY, ILI9341_BLACK);
+        return;
+    }
     if (store.tab != StoreTab::Owned) {
         bool known = item.isSpell && game.owned[store.selected] > 0;
         bool canBuy = item.price <= game.gold && !known;
@@ -1289,8 +1844,11 @@ void drawStoreDetails() {
             ILI9341_BLACK);
         return;
     }
+    uint8_t trade = findTrade(store.selected);
     if (item.isSpell) {
         tft.print("Spells cannot be sold");
+    } else if (trade != NO_ITEM) {
+        tft.printf("Trade for %s", items[trade].name);
     } else if (item.price > 0) {
         tft.printf("Sells for %lu gold",
             static_cast<unsigned long>(item.price));
@@ -1307,8 +1865,9 @@ void drawStoreDetails() {
             ILI9341_BLACK);
     }
     if (!item.isSpell) {
-        drawButton(STORE_TRADE, "SELL",
-            item.price > 0 ? PLAYER_GREEN : DISABLED_GREY,
+        drawButton(STORE_TRADE, trade != NO_ITEM ? "TRADE" : "SELL",
+            trade != NO_ITEM || item.price > 0
+                ? PLAYER_GREEN : DISABLED_GREY,
             ILI9341_BLACK);
     }
 }
@@ -1355,7 +1914,48 @@ void buySelectedItem() {
         snprintf(store.message, sizeof(store.message), "%s",
             item.healing > 0 ? "Bought! Use it in MY ITEMS"
             : item.dieSides > 0 || item.armor > 0
-                ? "Bought! Equip it in MY ITEMS" : "Bought!");
+                ? "Bought! Equip it in MY ITEMS"
+            : item.effectTurns > 0
+                ? "Bought! Cast it during a battle" : "Bought!");
+    }
+    refreshStore();
+}
+
+// Takes one of an item from the player, unequipping it if it was the last.
+void removeItem(uint8_t index) {
+    if (--game.owned[index] > 0) {
+        return;
+    }
+    if (game.weapon == index) {
+        game.weapon = NO_ITEM;
+    }
+    if (game.armor == index) {
+        game.armor = NO_ITEM;
+    }
+}
+
+// Swaps the trade items for the selected special store item.
+void tradeForSelectedItem() {
+    const StoreItem &item = items[store.selected];
+    uint8_t &owned = game.owned[store.selected];
+    if (item.tradeItemCount == 0) {
+        snprintf(store.message, sizeof(store.message),
+            "This cannot be traded for");
+    } else if (!canTradeFor(item)) {
+        formatTradeItems(store.message, sizeof(store.message),
+            "You still need", item, true);
+    } else if (owned == MAX_OWNED) {
+        snprintf(store.message, sizeof(store.message),
+            "You cannot carry any more");
+    } else {
+        for (uint8_t position = 0; position < item.tradeItemCount;
+            ++position) {
+            removeItem(item.tradeItems[position]);
+        }
+        ++owned;
+        snprintf(store.message, sizeof(store.message), "%s",
+            item.dieSides > 0 || item.armor > 0
+                ? "Traded! Equip it in SHOP, MY ITEMS" : "Traded!");
     }
     refreshStore();
 }
@@ -1366,19 +1966,21 @@ void sellSelectedItem() {
     if (item.isSpell) {
         return;
     }
-    if (item.price == 0) {
+    uint8_t trade = findTrade(index);
+    if (trade != NO_ITEM && game.owned[trade] == MAX_OWNED) {
+        snprintf(store.message, sizeof(store.message),
+            "You cannot carry any more");
+    } else if (trade != NO_ITEM) {
+        removeItem(index);
+        ++game.owned[trade];
+        snprintf(store.message, sizeof(store.message), "Traded for %s",
+            items[trade].name);
+    } else if (item.price == 0) {
         snprintf(store.message, sizeof(store.message),
             "The store will not buy this");
     } else {
         game.gold += item.price;
-        if (--game.owned[index] == 0) {
-            if (game.weapon == index) {
-                game.weapon = NO_ITEM;
-            }
-            if (game.armor == index) {
-                game.armor = NO_ITEM;
-            }
-        }
+        removeItem(index);
         snprintf(store.message, sizeof(store.message), "Sold for %lu gold",
             static_cast<unsigned long>(item.price));
     }
@@ -1444,6 +2046,10 @@ void handleStoreTouch(int x, int y) {
     if (pointInButton(x, y, STORE_BACK)) {
         game.screen = Screen::Explore;
         drawCurrentScreen();
+    } else if (store.tab == StoreTab::Special) {
+        if (store.selected != NO_ITEM && pointInButton(x, y, STORE_TRADE)) {
+            tradeForSelectedItem();
+        }
     } else if (pointInButton(x, y, BUY_TAB)) {
         showStoreTab(StoreTab::Items);
         drawStoreScreen();
@@ -1480,7 +2086,8 @@ void openPicker(StoreTab tab) {
 void drawPickerScreen() {
     tft.fillScreen(SCREEN_BACKGROUND);
     drawCenteredText(store.tab == StoreTab::Weapons ? "CHANGE WEAPON"
-        : "USE POTION", 8, 2, ILI9341_WHITE);
+        : store.tab == StoreTab::Potions ? "USE POTION" : "CAST SPELL",
+        8, 2, ILI9341_WHITE);
     drawStoreList();
     tft.setTextSize(1);
     tft.setTextColor(hpColor(game.playerHp, game.playerStartingHp));
@@ -1502,19 +2109,31 @@ void drinkPotion(uint8_t index) {
         drawPickerScreen();
         return;
     }
+    game.screen = Screen::Combat;
+    if (POTION_USES_TURN && startPlayerTurn()) {
+        return;
+    }
     game.playerHp += healed;
     --game.owned[index];
     char message[MESSAGE_BUFFER_SIZE];
     snprintf(message, sizeof(message), "%s heals %u HP", game.playerName,
         static_cast<unsigned>(healed));
-    game.screen = Screen::Combat;
-    showCombatMessage(message, POTION_USES_TURN, false, Screen::Combat);
+    if (POTION_USES_TURN) {
+        finishPlayerTurn(message);
+    } else {
+        showCombatMessage(message, false, false, Screen::Combat);
+    }
 }
 
 void handlePickerTouch(int x, int y) {
     uint8_t tapped = handleListTouch(x, y);
     if (tapped != NO_ITEM && store.tab == StoreTab::Potions) {
         drinkPotion(tapped);
+        return;
+    }
+    if (tapped != NO_ITEM && store.tab == StoreTab::CastSpells) {
+        game.screen = Screen::Combat;
+        castSpell(tapped);
         return;
     }
     if (tapped != NO_ITEM) {
@@ -1545,7 +2164,7 @@ uint8_t inventoryEntryCount() {
 
 void drawProfileLine(int row, const char *label, const char *value,
     uint16_t valueColor) {
-    int y = 32 + row * 16;
+    int y = 31 + row * 12;
     tft.setTextSize(1);
     tft.setTextColor(ACCENT_CYAN);
     tft.setCursor(124, y);
@@ -1605,18 +2224,24 @@ void drawProfileScreen() {
 
     char value[24];
     drawProfileLine(0, "Type", game.playerName, ILI9341_WHITE);
+    snprintf(value, sizeof(value), "%lu",
+        static_cast<unsigned long>(playerLevel()));
+    drawProfileLine(1, "Level", value, ILI9341_WHITE);
+    snprintf(value, sizeof(value), "%lu / %lu",
+        static_cast<unsigned long>(game.xp),
+        static_cast<unsigned long>(playerLevel() * XP_PER_LEVEL));
+    drawProfileLine(2, "XP", value, ILI9341_WHITE);
     snprintf(value, sizeof(value), "%u / %u",
         static_cast<unsigned>(game.playerHp),
         static_cast<unsigned>(game.playerStartingHp));
-    drawProfileLine(1, "HP", value,
+    drawProfileLine(3, "HP", value,
         hpColor(game.playerHp, game.playerStartingHp));
     snprintf(value, sizeof(value), "%lu",
         static_cast<unsigned long>(game.gold));
-    drawProfileLine(2, "Gold", value, ILI9341_YELLOW);
+    drawProfileLine(4, "Gold", value, ILI9341_YELLOW);
     for (uint8_t skill = 0; skill < SKILL_COUNT; ++skill) {
-        snprintf(value, sizeof(value), game.skills[skill] == 0 ? "%d" : "%+d",
-            static_cast<int>(game.skills[skill]));
-        drawProfileLine(3 + skill, SKILL_NAMES[skill], value, ILI9341_WHITE);
+        formatSkill(value, sizeof(value), skill);
+        drawProfileLine(5 + skill, SKILL_NAMES[skill], value, ILI9341_WHITE);
     }
 
     drawProfileInventory();
@@ -1640,6 +2265,92 @@ void handleProfileTouch(int x, int y) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Skills training screen
+// ---------------------------------------------------------------------------
+
+const Button TRAINING_BACK = {4, 207, 98, 30};
+const char *const SKILL_HELP[SKILL_COUNT] = {
+    "Hit more often with spells",
+    "Rob monsters more often",
+    "Hit more often with weapons"
+};
+
+Button trainButton(uint8_t skill) {
+    Button button = {214, 38 + skill * 48, 98, 36};
+    return button;
+}
+
+void drawTrainingScreen() {
+    tft.fillScreen(SCREEN_BACKGROUND);
+    drawCenteredText("SKILLS TRAINING", 8, 2, ILI9341_WHITE);
+    char text[32];
+    for (uint8_t skill = 0; skill < SKILL_COUNT; ++skill) {
+        Button button = trainButton(skill);
+        tft.fillRect(4, button.y - 4, SCREEN_WIDTH - 8, 44, PANEL_BACKGROUND);
+        tft.setTextSize(2);
+        tft.setTextColor(ACCENT_CYAN);
+        tft.setCursor(10, button.y + 1);
+        tft.print(SKILL_NAMES[skill]);
+        formatSkill(text, sizeof(text), skill);
+        tft.setTextSize(1);
+        tft.setTextColor(ILI9341_YELLOW);
+        tft.setCursor(118, button.y + 5);
+        tft.print(text);
+        tft.setTextColor(ILI9341_WHITE);
+        tft.setCursor(10, button.y + 24);
+        tft.print(SKILL_HELP[skill]);
+
+        bool canTrain = game.gold >= TRAINING_COST &&
+            game.skills[skill] < MAX_SKILL;
+        snprintf(text, sizeof(text), "TRAIN %lu gold",
+            static_cast<unsigned long>(TRAINING_COST));
+        drawButton(button, text, canTrain ? PLAYER_GREEN : DISABLED_GREY,
+            ILI9341_BLACK);
+    }
+    tft.setTextSize(1);
+    tft.setTextColor(ILI9341_YELLOW);
+    tft.setCursor(10, 186);
+    tft.print(trainingMessage);
+    tft.setCursor(118, 218);
+    tft.printf("Gold %lu", static_cast<unsigned long>(game.gold));
+    drawButton(TRAINING_BACK, "BACK", PLAYER_GREEN, ILI9341_BLACK);
+}
+
+void trainSkill(uint8_t skill) {
+    if (game.skills[skill] >= MAX_SKILL) {
+        snprintf(trainingMessage, sizeof(trainingMessage),
+            "%s cannot go any higher", SKILL_NAMES[skill]);
+    } else if (game.gold < TRAINING_COST) {
+        snprintf(trainingMessage, sizeof(trainingMessage),
+            "You need %lu more gold",
+            static_cast<unsigned long>(TRAINING_COST - game.gold));
+    } else {
+        game.gold -= TRAINING_COST;
+        ++game.skills[skill];
+        snprintf(trainingMessage, sizeof(trainingMessage),
+            game.skills[skill] == 0 ? "%s is now %d" : "%s is now %+d",
+            SKILL_NAMES[skill], static_cast<int>(game.skills[skill]));
+    }
+    drawTrainingScreen();
+}
+
+void handleTrainingTouch(int x, int y) {
+    if (pointInButton(x, y, TRAINING_BACK)) {
+        game.screen = Screen::Explore;
+        drawCurrentScreen();
+        return;
+    }
+    for (uint8_t skill = 0; skill < SKILL_COUNT; ++skill) {
+        if (pointInButton(x, y, trainButton(skill))) {
+            trainSkill(skill);
+            return;
+        }
+    }
+}
+
+void saveGame();
+
 void handleExploreTouch(int x, int y) {
     if (pointInButton(x, y, exploreButton())) {
         startEncounter();
@@ -1647,10 +2358,21 @@ void handleExploreTouch(int x, int y) {
         showStoreTab(StoreTab::Items);
         game.screen = Screen::Store;
         drawCurrentScreen();
+    } else if (specialStoreUnlocked() &&
+        pointInButton(x, y, SPECIAL_SHOP_BUTTON)) {
+        showStoreTab(StoreTab::Special);
+        game.screen = Screen::Store;
+        drawCurrentScreen();
     } else if (pointInButton(x, y, profileButton())) {
         profilePage = 0;
         game.screen = Screen::Profile;
         drawCurrentScreen();
+    } else if (pointInButton(x, y, trainingButton())) {
+        trainingMessage[0] = '\0';
+        game.screen = Screen::Training;
+        drawCurrentScreen();
+    } else if (pointInButton(x, y, SAVE_BUTTON)) {
+        saveGame();
     }
 }
 
@@ -1660,7 +2382,7 @@ void handleCombatTouch(int x, int y) {
         return;
     }
 
-    if (pointInButton(x, y, RUN_BUTTON)) {
+    if (pointInButton(x, y, runButton())) {
         game.screen = Screen::Explore;
         drawCurrentScreen();
     } else if (pointInButton(x, y, ATTACK_BUTTON)) {
@@ -1669,8 +2391,10 @@ void handleCombatTouch(int x, int y) {
         openPicker(StoreTab::Weapons);
     } else if (pointInButton(x, y, POTION_BUTTON)) {
         openPicker(StoreTab::Potions);
-    } else if (pointInButton(x, y, ROB_BUTTON)) {
+    } else if (pointInButton(x, y, robButton())) {
         performTheft();
+    } else if (playerCastsSpells() && pointInButton(x, y, CAST_BUTTON)) {
+        openPicker(StoreTab::CastSpells);
     }
 }
 
@@ -1699,6 +2423,435 @@ void readTouchPosition(int &x, int &y) {
         0, SCREEN_HEIGHT - 1);
 }
 
+// ---------------------------------------------------------------------------
+// Saved games: one text file for each character in SAVE_DIRECTORY
+// ---------------------------------------------------------------------------
+
+std::vector<std::string> saveFiles;  // file names, only while loading a game
+size_t firstSaveRow = 0;
+char loadMessage[48];
+
+// Runs an action that uses the SD card. If it fails, the card is mounted again
+// and the action gets one more try, because the card may have been swapped.
+// The card shares its SPI bus with the touchscreen, so touch is off meanwhile.
+template <typename Action>
+bool withSdCard(Action action) {
+    for (uint8_t attempt = 0; attempt < 2; ++attempt) {
+        if (!sdCardMounted) {
+            SD.end();
+            initSdCard();
+        }
+        bool done = sdCardMounted && selectSdBus() && action();
+        selectTouchBus();
+        if (done) {
+            return true;
+        }
+        sdCardMounted = false;
+    }
+    return false;
+}
+
+// The name becomes a file name, so it cannot use characters FAT forbids.
+bool isValidName(const char *name) {
+    size_t length = strlen(name);
+    if (length == 0 || length > MAX_NAME_LENGTH || name[0] == ' ' ||
+        name[0] == '.' || name[length - 1] == ' ') {
+        return false;
+    }
+    for (; *name != '\0'; ++name) {
+        if (*name < ' ' || *name > '~' ||
+            strchr("\\/:*?\"<>|", *name) != nullptr) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void addSaveLine(std::string &text, const char *key, const char *value) {
+    text.append(key).append("=").append(value).append("\n");
+}
+
+void addSaveNumber(std::string &text, const char *key, long long value) {
+    char number[24];
+    snprintf(number, sizeof(number), "%lld", value);
+    addSaveLine(text, key, number);
+}
+
+// Items are saved by name, so the CSV files can be reordered or added to.
+std::string buildSaveText() {
+    std::string text;
+    addSaveLine(text, "name", game.characterName);
+    addSaveLine(text, "type", game.playerName);
+    addSaveNumber(text, "hp", game.playerHp);
+    addSaveNumber(text, "maxhp", game.playerStartingHp);
+    addSaveNumber(text, "xp", game.xp);
+    addSaveNumber(text, "gold", game.gold);
+    for (uint8_t skill = 0; skill < SKILL_COUNT; ++skill) {
+        addSaveNumber(text, SKILL_NAMES[skill], game.skills[skill]);
+    }
+    if (game.weapon != NO_ITEM) {
+        addSaveLine(text, "weapon", items[game.weapon].name);
+    }
+    if (game.armor != NO_ITEM) {
+        addSaveLine(text, "armor", items[game.armor].name);
+    }
+    for (uint8_t index = 0; index < itemCount; ++index) {
+        if (game.owned[index] > 0) {
+            char value[48];
+            snprintf(value, sizeof(value), "%u %s",
+                static_cast<unsigned>(game.owned[index]), items[index].name);
+            addSaveLine(text, "item", value);
+        }
+    }
+    return text;
+}
+
+// The new file is written and checked before the old one is removed, so a full
+// card or a failed write does not lose the previous save.
+bool writeSaveFile(const std::string &text, const std::string &path) {
+    if (!SD.exists(SAVE_DIRECTORY) && !SD.mkdir(SAVE_DIRECTORY)) {
+        return false;
+    }
+    File file = SD.open(SAVE_TEMP_PATH, FILE_WRITE);
+    if (!file) {
+        return false;
+    }
+    file.write(reinterpret_cast<const uint8_t *>(text.data()), text.size());
+    file.close();
+    file = SD.open(SAVE_TEMP_PATH, FILE_READ);
+    bool written = file && file.size() == text.size();
+    if (file) {
+        file.close();
+    }
+    if (!written) {
+        SD.remove(SAVE_TEMP_PATH);
+        return false;
+    }
+    if (SD.exists(path.c_str()) && !SD.remove(path.c_str())) {
+        return false;
+    }
+    return SD.rename(SAVE_TEMP_PATH, path.c_str());
+}
+
+void saveGame() {
+    std::string text = buildSaveText();
+    std::string path = std::string(SAVE_DIRECTORY) + "/" +
+        game.characterName + SAVE_EXTENSION;
+    bool saved = withSdCard([&]() { return writeSaveFile(text, path); });
+    Serial.printf("Save %s: %s\n", path.c_str(), saved ? "ok" : "failed");
+
+    // Shown in place of the title until another screen is opened
+    char message[48];
+    snprintf(message, sizeof(message), saved ? "Saved as %s%s"
+        : "Not saved. Check the SD card", game.characterName, SAVE_EXTENSION);
+    tft.fillRect(0, 0, SCREEN_WIDTH, 26, SCREEN_BACKGROUND);
+    drawCenteredText(message, 10, 1, saved ? ILI9341_YELLOW : ILI9341_RED);
+}
+
+// Reads the text of a save file, changing it in the process. Returns false if
+// the character cannot be played.
+bool parseSaveText(char *text, GameState &loaded) {
+    loaded.weapon = NO_ITEM;
+    loaded.armor = NO_ITEM;
+    loaded.playerIndex = NO_CHARACTER;
+    loaded.monsterIndex = NO_CHARACTER;
+    char *position = nullptr;
+    for (char *line = strtok_r(text, "\r\n", &position); line != nullptr;
+        line = strtok_r(nullptr, "\r\n", &position)) {
+        char *value = strchr(line, '=');
+        if (value == nullptr) {
+            continue;
+        }
+        *value++ = '\0';
+        value = trimText(value);
+        const char *key = trimText(line);
+        int skill = findSkill(key);
+        if (skill >= 0) {
+            loaded.skills[skill] = constrain(atoi(value), -MAX_SKILL,
+                MAX_SKILL);
+        } else if (strcasecmp(key, "name") == 0) {
+            if (!isValidName(value)) {
+                return false;
+            }
+            snprintf(loaded.characterName, sizeof(loaded.characterName),
+                "%s", value);
+        } else if (strcasecmp(key, "type") == 0) {
+            loaded.playerIndex = findArt(value, true);
+        } else if (strcasecmp(key, "hp") == 0) {
+            loaded.playerHp = std::min<uint32_t>(255, parseNumber(value));
+        } else if (strcasecmp(key, "maxhp") == 0) {
+            loaded.playerStartingHp =
+                std::min<uint32_t>(255, parseNumber(value));
+        } else if (strcasecmp(key, "xp") == 0) {
+            loaded.xp = std::min(MAX_XP, parseNumber(value));
+        } else if (strcasecmp(key, "gold") == 0) {
+            loaded.gold = parseNumber(value);
+        } else if (strcasecmp(key, "weapon") == 0) {
+            loaded.weapon = findItem(value);
+        } else if (strcasecmp(key, "armor") == 0) {
+            loaded.armor = findItem(value);
+        } else if (strcasecmp(key, "item") == 0) {
+            char *name = nullptr;
+            unsigned long count = strtoul(value, &name, 10);
+            name = trimText(name);
+            uint8_t index = findItem(name);
+            if (index == NO_ITEM) {
+                Serial.printf("Load: no item or spell named %s\n", name);
+                continue;
+            }
+            loaded.owned[index] = std::min<unsigned long>(count,
+                items[index].isSpell ? 1 : MAX_OWNED);
+        }
+    }
+    if (loaded.characterName[0] == '\0' ||
+        loaded.playerIndex == NO_CHARACTER || loaded.playerHp == 0 ||
+        loaded.playerHp > loaded.playerStartingHp) {
+        return false;
+    }
+    copyCharacterName(loaded.playerIndex, loaded.playerName,
+        sizeof(loaded.playerName));
+    if (loaded.weapon != NO_ITEM && (loaded.owned[loaded.weapon] == 0 ||
+            items[loaded.weapon].dieSides == 0)) {
+        loaded.weapon = NO_ITEM;
+    }
+    if (loaded.armor != NO_ITEM && (loaded.owned[loaded.armor] == 0 ||
+            items[loaded.armor].armor == 0)) {
+        loaded.armor = NO_ITEM;
+    }
+    return true;
+}
+
+bool readSaveFile(const std::string &path, std::string &text) {
+    File file = SD.open(path.c_str(), FILE_READ);
+    if (!file) {
+        return false;
+    }
+    text.assign(std::min<size_t>(file.size(), MAX_SAVE_SIZE), '\0');
+    bool complete = text.empty() ||
+        static_cast<size_t>(file.read(reinterpret_cast<uint8_t *>(&text[0]),
+            text.size())) == text.size();
+    file.close();
+    return complete;
+}
+
+bool listSaveFiles() {
+    saveFiles.clear();
+    if (!SD.exists(SAVE_DIRECTORY)) {
+        return true;  // nothing has been saved yet
+    }
+    File directory = SD.open(SAVE_DIRECTORY);
+    if (!directory) {
+        return false;
+    }
+    for (File file = directory.openNextFile(); file;
+        file = directory.openNextFile()) {
+        const char *slash = strrchr(file.name(), '/');
+        const char *name = slash == nullptr ? file.name() : slash + 1;
+        const char *extension = strrchr(name, '.');
+        if (!file.isDirectory() && name[0] != '.' && extension != nullptr &&
+            strcasecmp(extension, SAVE_EXTENSION) == 0) {
+            saveFiles.push_back(name);
+        }
+        file.close();
+    }
+    directory.close();
+    std::sort(saveFiles.begin(), saveFiles.end(),
+        [](const std::string &first, const std::string &second) {
+            return strcasecmp(first.c_str(), second.c_str()) < 0;
+        });
+    return true;
+}
+
+void openLoadScreen() {
+    loadMessage[0] = '\0';
+    firstSaveRow = 0;
+    sdCardMounted = false;  // the card may have been swapped, so mount it now
+    if (!withSdCard(listSaveFiles)) {
+        saveFiles.clear();
+        snprintf(loadMessage, sizeof(loadMessage), "Cannot read the SD card");
+    } else if (saveFiles.empty()) {
+        snprintf(loadMessage, sizeof(loadMessage), "No saved games found");
+    }
+    game.screen = Screen::LoadGame;
+    drawCurrentScreen();
+}
+
+const Button LOAD_CANCEL = {4, 207, 98, 30};
+const Button LOAD_UP = {284, 32, 32, 78};
+const Button LOAD_DOWN = {284, 113, 32, 78};
+
+void drawLoadScreen() {
+    tft.fillScreen(SCREEN_BACKGROUND);
+    drawCenteredText("LOAD GAME", 8, 2, ILI9341_WHITE);
+    tft.setTextSize(1);
+    for (uint8_t row = 0; row < SAVE_ROWS &&
+        firstSaveRow + row < saveFiles.size(); ++row) {
+        const std::string &file = saveFiles[firstSaveRow + row];
+        int y = STORE_LIST_Y + row * STORE_ROW_HEIGHT;
+        tft.fillRect(4, y, STORE_LIST_WIDTH, STORE_ROW_HEIGHT - 2,
+            PANEL_BACKGROUND);
+        tft.setTextColor(ILI9341_WHITE);
+        tft.setCursor(10, y + 7);
+        tft.printf("%.44s",
+            file.substr(0, file.size() - strlen(SAVE_EXTENSION)).c_str());
+    }
+    if (saveFiles.size() > SAVE_ROWS) {
+        drawButton(LOAD_UP, "UP", PANEL_BACKGROUND,
+            firstSaveRow > 0 ? ILI9341_WHITE : DISABLED_GREY);
+        drawButton(LOAD_DOWN, "DOWN", PANEL_BACKGROUND,
+            firstSaveRow + SAVE_ROWS < saveFiles.size()
+                ? ILI9341_WHITE : DISABLED_GREY);
+        tft.setTextColor(ILI9341_WHITE);
+        tft.setCursor(230, 218);
+        tft.printf("Page %u of %u",
+            static_cast<unsigned>(firstSaveRow / SAVE_ROWS + 1),
+            static_cast<unsigned>((saveFiles.size() - 1) / SAVE_ROWS + 1));
+    }
+    if (saveFiles.empty()) {
+        drawCenteredText(loadMessage, 100, 1, ILI9341_WHITE);
+    } else {
+        drawCenteredText(loadMessage, 195, 1, ILI9341_YELLOW);
+    }
+    drawButton(LOAD_CANCEL, "CANCEL", PLAYER_GREEN, ILI9341_BLACK);
+}
+
+void loadGame(const std::string &fileName) {
+    std::string path = std::string(SAVE_DIRECTORY) + "/" + fileName;
+    std::string text;
+    GameState loaded = {};
+    if (!withSdCard([&]() { return readSaveFile(path, text); })) {
+        snprintf(loadMessage, sizeof(loadMessage),
+            "Cannot read this file from the SD card");
+    } else if (!parseSaveText(&text[0], loaded)) {
+        snprintf(loadMessage, sizeof(loadMessage),
+            "This is not a working saved game");
+    } else {
+        game = loaded;
+        game.screen = Screen::Explore;
+        std::vector<std::string>().swap(saveFiles);  // frees the memory
+    }
+    drawCurrentScreen();
+}
+
+void handleLoadTouch(int x, int y) {
+    if (pointInButton(x, y, LOAD_CANCEL)) {
+        game.screen = Screen::CharacterSelection;
+        drawCurrentScreen();
+    } else if (pointInButton(x, y, LOAD_UP)) {
+        if (firstSaveRow > 0) {
+            firstSaveRow -= SAVE_ROWS;
+            loadMessage[0] = '\0';
+            drawCurrentScreen();
+        }
+    } else if (pointInButton(x, y, LOAD_DOWN)) {
+        if (firstSaveRow + SAVE_ROWS < saveFiles.size()) {
+            firstSaveRow += SAVE_ROWS;
+            loadMessage[0] = '\0';
+            drawCurrentScreen();
+        }
+    } else if (x < 4 + STORE_LIST_WIDTH && y >= STORE_LIST_Y &&
+        y < STORE_LIST_Y + SAVE_ROWS * STORE_ROW_HEIGHT) {
+        size_t position = firstSaveRow +
+            (y - STORE_LIST_Y) / STORE_ROW_HEIGHT;
+        if (position < saveFiles.size()) {
+            loadGame(std::string(saveFiles[position]));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Character name screen, with the keyboard used by wifi-login
+// ---------------------------------------------------------------------------
+
+const Button NAME_BACK = {248, 2, 68, 26};
+CydKbState keyboard;
+uint32_t lastKeyTouch = 0;
+
+// Shows the message, if there is one, in place of the name.
+void drawNameBox(const char *message) {
+    tft.fillRect(8, 36, 304, 26, SCREEN_BACKGROUND);
+    tft.drawRect(8, 36, 304, 26, ILI9341_WHITE);
+    tft.setTextSize(1);
+    tft.setTextColor(ILI9341_YELLOW);
+    tft.setCursor(14, 45);
+    tft.print("Name:");
+    if (message != nullptr) {
+        tft.setTextColor(ILI9341_RED);
+        tft.setCursor(54, 45);
+        tft.print(message);
+    } else {
+        tft.setTextSize(2);
+        tft.setTextColor(ILI9341_WHITE);
+        tft.setCursor(54, 41);
+        tft.print(cydKeyboardBuffer);
+    }
+}
+
+void drawNameScreen() {
+    tft.fillScreen(ILI9341_BLACK);
+    char title[NAME_BUFFER_SIZE + 12];
+    snprintf(title, sizeof(title), "Name your %s", game.playerName);
+    tft.setTextSize(2);
+    tft.setTextColor(ILI9341_WHITE);
+    tft.setCursor(8, 8);
+    tft.print(title);
+    drawButton(NAME_BACK, "BACK", PLAYER_GREEN, ILI9341_BLACK);
+    cydKeyboardBegin(tft, ts, keyboard, 0, 66, 320, 174);
+    drawNameBox(nullptr);
+    // The finger that chose the character must not press a key as well
+    keyboard.wasTouched = true;
+    lastKeyTouch = millis();
+}
+
+void leaveNameScreen(Screen screen) {
+    touchWasDown = true;  // wait for the finger to lift
+    lastTouchTime = millis();
+    game.screen = screen;
+    drawCurrentScreen();
+}
+
+void updateNameScreen() {
+    if (ts.touched()) {
+        lastKeyTouch = millis();
+        int x = 0;
+        int y = 0;
+        readTouchPosition(x, y);
+        if (!keyboard.wasTouched && pointInButton(x, y, NAME_BACK)) {
+            leaveNameScreen(Screen::CharacterSelection);
+            return;
+        }
+    }
+    size_t oldLength = strlen(cydKeyboardBuffer);
+    bool okPressed = cydKeyboardUpdate(tft, ts, keyboard) == 1;
+    if (!keyboard.wasTouched && millis() - lastKeyTouch < KEY_RELEASE_MS) {
+        keyboard.wasTouched = true;
+    }
+
+    if (okPressed) {
+        char *name = trimText(cydKeyboardBuffer);
+        if (!isValidName(name)) {
+            cydKeyboardBuffer[0] = '\0';
+            drawNameBox("Type a name first");
+            return;
+        }
+        snprintf(game.characterName, sizeof(game.characterName), "%s", name);
+        leaveNameScreen(Screen::Explore);
+        return;
+    }
+    size_t length = strlen(cydKeyboardBuffer);
+    if (length == oldLength) {
+        return;
+    }
+    const char *message = nullptr;
+    if (length > MAX_NAME_LENGTH) {
+        cydKeyboardBuffer[MAX_NAME_LENGTH] = '\0';
+    } else if (length > oldLength && cydKeyboardBuffer[length - 1] == '*') {
+        cydKeyboardBuffer[length - 1] = '\0';
+        message = "A name cannot contain *";
+    }
+    drawNameBox(message);
+}
+
 void handleTouch() {
     if (!ts.touched()) {
         touchWasDown = false;
@@ -1717,6 +2870,11 @@ void handleTouch() {
         case Screen::CharacterSelection:
             handleCharacterSelectionTouch(x, y);
             break;
+        case Screen::LoadGame:
+            handleLoadTouch(x, y);
+            break;
+        case Screen::NameEntry:
+            break;  // handled by updateNameScreen()
         case Screen::Explore:
             handleExploreTouch(x, y);
             break;
@@ -1731,6 +2889,9 @@ void handleTouch() {
             break;
         case Screen::Picker:
             handlePickerTouch(x, y);
+            break;
+        case Screen::Training:
+            handleTrainingTouch(x, y);
             break;
         case Screen::GameOver:
             handleGameOverTouch(x, y);
@@ -1767,7 +2928,11 @@ void setup() {
 
 void loop() {
     updateCombatMessage();
-    handleTouch();
+    if (game.screen == Screen::NameEntry) {
+        updateNameScreen();
+    } else {
+        handleTouch();
+    }
     delay(10);
 }
 
