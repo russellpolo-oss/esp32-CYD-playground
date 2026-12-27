@@ -20,7 +20,7 @@
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "Animal Rescue"
-#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_VERSION    "1.0.2"
 #define CYD_APP_ICON       "art/puppy.png"
 #define CYD_APP_ID         "animal_rescue"
 // SD card folder that cyd-package.py uploads with the app

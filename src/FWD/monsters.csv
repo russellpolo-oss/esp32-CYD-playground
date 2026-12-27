@@ -1,0 +1,7 @@
+Name,Attack,damage,armor,HP,drops,gold,xp,notes,frequency
+Rat,-3,d1,0,2,rat tail,3,5,,50
+Lion,0,d5,4,10,"lion claw, lion pelt",10,15,,25
+Dragon,2,d8,6,20,"dragon eye, dragon Scale",35,30,,10
+Cyclops,1,d6,7,25,"cyclops hammer, cyclops club, cyclops eye",25,40,,5
+troll,0,d4,5,15,,20,25,"troll hair, troll toenail",10
+cave spider,2,d2+2,1,15,"silk,spider eye",15,15,poison level 1,25

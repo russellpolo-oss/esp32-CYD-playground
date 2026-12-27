@@ -1,0 +1,4 @@
+Type,Inventory,Hit Points,Gold,skill
+Wizard,fireball,15,100,"+1 magic,+1 theft"
+Fighter,"sword,leather Armor",15,100,"+1 Fighting,-1 theft"
+Thief,sword+,15,100,"+2 theft"

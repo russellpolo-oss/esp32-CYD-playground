@@ -1,0 +1,30 @@
+Name,Desription,Healing,Aromor,Damage,price,Special Store,special
+Sword,Standard Sword,,,d3,50,No,
+Sword+,Sharper sword,,,d4,100,No,
+Uncommon Sword,"Long range, sharper",,,d5,500,No,
+Rare Sword,"Longest Range, double Bladed",,,d6,800,No,
+Super Rare Sword,Extra damage Aginst Dragon,,,d5+1,1000,no,dragon+1
+Epic Sword,Extra damage ,,,d6+2,1350,no,
+Legendory Sword,Never missess,,,d6+6,1753,no,miss=0
+Mythical Sword,"Never misses , extra damage vs cyclops",,,d9+6,2120,no,"miss=0,cyclops+3"
+Secret Sword,,,,d12+7,1 dragon Eye,yes,"miss=0,extra damage on 1/2 health"
+Classic Sword,Near God Level Sword,,,d49+10,"1 cyclopose club, one cyclops eye",yes,"miss=0,+5 extra damage on creature with any damage"
+dragon eye,eye of Dragon ,,,,500,droponly,
+cyclops club,weapon used by cyclops,,,d4+1,600,droponly,misc=0.5
+cyclops eye,eye of the cyclops,,,,1000,droponly,
+dragon scale,opens door to spcial shop,,,,,droponly,
+cyclops hammer,the hammer of a cyclops,,,d2,,droponly,trade for armor
+cyclops armor,armor worn by cyclops,,5,,,,
+leather armor,normal armor,,2,,75,no,
+Iron Armor,iron armor,,3,,125,no,
+diamond Armor,Diamond Armor ,,7,,1000,no,
+Healing Potion Level 1,,2,,,10,no,
+Healing Potion Level 2,,5,,,30,no,
+Healing Potion Level 3,,10,,,50,no,
+rat tail,the tail of a rat,,,,3,droponly,
+silk,sik from spider,,,,25,droponly,
+spider eye,eye of spider,,,,25,droponly,
+lion claw,claw of lion,,,,10,droponly,
+lion pelt,pelt of lion,,,,25,droponly,
+troll hair,hair of troll,,,,15,droponly,
+troll toenail,nail of troll,,,,10,droponly,

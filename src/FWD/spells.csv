@@ -1,0 +1,7 @@
+name,damage,cost,special
+fireball,d3,50,
+mega fireball,d6+4,300,
+Ultra Firevball,d5+10,700,
+illusion,,50,theft+5
+damageUpgrade,,100,+2 damage for 3 turns
+poison level 1,,,1 damage for 3 turns
