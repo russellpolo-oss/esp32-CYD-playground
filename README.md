@@ -121,10 +121,10 @@ Replace `COM5` with the device's serial port.
 
 Build the SD-card app updater with `pio run -e app-update` and upload it with
 `pio run -e app-update -t upload`. It uses the saved Wi-Fi credentials and
-mounted SD card, then checks the signed app catalog. The default `UPDATED`
+mounted SD card, then loads the app catalog. The default `UPDATED`
 view lists installed apps with newer releases;
 `NEW` shows apps without a root manifest on the SD card, and `ALL` shows every
-verified catalog app. Downloads are SHA-256 checked before replacing files.
-Release and firmware signatures are verified using the public key embedded in
+catalog app. Downloads are SHA-256 checked before replacing files.
+When an app is selected for installation, its release and firmware signatures are verified using the public key embedded in
 `src/app-update.cpp`. Manifests are saved in the SD-card root, and artifact
 paths follow the signed manifest.

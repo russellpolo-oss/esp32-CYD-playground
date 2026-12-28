@@ -27,7 +27,7 @@
 #include <vector>
 
 #define CYD_APP_NAME "App Update"
-#define CYD_APP_VERSION "1.0.4"
+#define CYD_APP_VERSION "1.0.5"
 #define CYD_APP_ICON "art/unknown.jpg"
 #define CYD_APP_ID "app_update"
 
@@ -79,8 +79,8 @@ struct ArtifactDownload {
     uint32_t artifactId;
 };
 
-// The list of apps keeps only the basic details, because the files of all apps
-// together do not fit in memory. installRelease() loads them again.
+// The list of apps has only the ID, name and version from the catalog, which are not
+// verified. installRelease() loads the rest and verifies the release signature.
 struct AppRelease {
     String id;
     String name;
@@ -1244,10 +1244,12 @@ bool isSafeMode() {
     }
 }
 
+// One request for all apps. Their files and signatures are not loaded here, because
+// a secure connection for every app takes a long time.
 bool loadAvailableApps() {
     availableApps.clear();
     JsonDocument catalog;
-    if (!fetchJson(CATALOG_URL, catalog)) {
+    if (!fetchJson(String(CATALOG_URL) + "&api=" + UPDATER_API, catalog)) {
         return false;
     }
     JsonArrayConst applications =
@@ -1284,21 +1286,17 @@ bool loadAvailableApps() {
             continue;
         }
         getString(application["name"], appName);
-        Serial.printf(
-            "[APP UPDATE] Catalog candidate: %s (%s)\n",
-            appId.c_str(),
-            appName.isEmpty() ? "unnamed" : appName.c_str()
-        );
 
         AppRelease release = {};
-        if (!loadReleaseDetails(appId, appName, release)) {
-            Serial.printf("[APP UPDATE] EXCLUDED app %s: no verified release\n",
+        uint32_t versionParts[3];
+        if (!getString(application["version"], release.version) ||
+            !parseVersion(release.version, versionParts)) {
+            Serial.printf("[APP UPDATE] EXCLUDED app %s: missing/invalid version\n",
                 appId.c_str());
             continue;
         }
-        if (release.name.isEmpty()) {
-            release.name = appName.isEmpty() ? appId : appName;
-        }
+        release.id = appId;
+        release.name = appName.isEmpty() ? appId : appName;
 
         for (const InstalledApp& installed : installedApps) {
             if (installed.id == release.id) {
@@ -1307,8 +1305,6 @@ bool loadAvailableApps() {
                 break;
             }
         }
-        release.manifestJson = String();
-        std::vector<ArtifactDownload>().swap(release.artifacts);
         availableApps.push_back(release);
         Serial.printf("[APP UPDATE] Listed release: %s v%s\n",
             release.id.c_str(), release.version.c_str());
@@ -1482,7 +1478,7 @@ void drawScreen() {
             ? "No updates available"
             : currentFilter == FILTER_NEW
                 ? "No new applications"
-                : "No verified applications";
+                : "No applications";
     } else {
         summary = String(visibleApps.size()) + " application(s)";
     }
@@ -1714,12 +1710,18 @@ bool replaceSdFile(const String& tempPath, const String& destinationPath) {
 }
 
 bool installRelease(AppRelease& listedApp) {
-    showMessage("Loading file list...", listedApp.name);
+    showMessage("Verifying release...", listedApp.name);
     AppRelease app = {};
     // This also verifies the release signature
     if (!loadReleaseDetails(listedApp.id, listedApp.name, app)) {
         showError("Release unavailable",
             "Could not load or verify the release.");
+        return false;
+    }
+    // The listed version was not verified. Do not install an older release instead.
+    if (compareVersions(app.version, listedApp.version) < 0) {
+        showError("Release unavailable",
+            "The website offers an older version than listed.");
         return false;
     }
 
@@ -1905,14 +1907,14 @@ void setup() {
         failAndWait("SD card error", "Could not read the SD card root.");
     }
 
-    drawStatusScreen("Checking signed app catalog...");
+    drawStatusScreen("Loading app catalog...");
     if (!loadAvailableApps()) {
         failAndWait("Catalog unavailable", "Could not load the app catalog.");
     }
 
     statusMessage = isSafeMode()
         ? "Restarted after a crash: only App Update is listed."
-        : "Verified catalog loaded.";
+        : "Catalog loaded.";
     appUpdateReady = true;
     drawScreen();
 }

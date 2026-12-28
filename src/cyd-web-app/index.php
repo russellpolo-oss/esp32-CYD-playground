@@ -505,7 +505,14 @@ if ($action === 'stored') {
 }
 
 if ($action === 'catalog') {
-    jsonResponse(['ok' => true, 'applications' => catalogData($pdo)]);
+    $applications = catalogData($pdo);
+    // 1.0.4 and earlier do not send their number here. For them, action=app decides.
+    if (isset($_GET['api']) && (updaterApi() ?? MIN_UPDATER_API) < MIN_UPDATER_API) {
+        $applications = array_values(array_filter(
+            $applications, fn(array $app): bool => $app['app_key'] === UPDATER_APP_KEY
+        ));
+    }
+    jsonResponse(['ok' => true, 'applications' => $applications]);
 }
 
 if ($action === 'app') {

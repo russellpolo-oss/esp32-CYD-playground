@@ -124,6 +124,10 @@ these do not fit in memory. The website therefore recognises the version that as
 | 1.0.3 | `compact=1` (counts as `api` 1) | all applications |
 | 1.0.4 and later | `compact=1&api=2` | all applications |
 
+From 1.0.5, App Update lists the applications from the `catalog` response alone, with
+`&api=2`. It loads an application's files and verifies its signatures when the user
+installs it.
+
 Devices are recognised by their user agent, `ESP32HTTPClient`. Browsers and
 `cyd-package.py` get the full data.
 
