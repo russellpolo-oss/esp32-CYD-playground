@@ -4,9 +4,12 @@
 #include "common_stats.cpp"
 #include "common_keyboard.h"
 #include "common_sdcard.h"
-#include "fwd_art.h"
 
 #include <SD.h>
+#include <PNGdec.h>
+#undef INTELSHORT
+#undef INTELLONG
+#include <AnimatedGIF.h>
 #include <algorithm>
 #include <ctype.h>
 #include <esp_system.h>
@@ -20,9 +23,11 @@
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "Fighter Wizard Thief"
-#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_VERSION    "1.0.2"
 #define CYD_APP_ICON       "art/unknown.jpg"
 #define CYD_APP_ID "fwd_battle"
+// SD card folder that cyd-package.py uploads with the app
+#define CYD_APP_ASSETPATH  "/FWD"
 
 
 namespace {
@@ -31,6 +36,7 @@ const uint8_t NO_CHARACTER = 0xFF;
 const size_t NAME_BUFFER_SIZE = 24;
 const size_t MESSAGE_BUFFER_SIZE = 192;
 const uint16_t SCREEN_BACKGROUND = 0x0841;
+const uint32_t SCREEN_BACKGROUND_RGB = 0x080808;  // the same color
 const uint16_t PANEL_BACKGROUND = 0x2104;
 const uint16_t DISABLED_GREY = 0x7BEF;
 const uint16_t ACCENT_CYAN = 0x07FF;
@@ -48,7 +54,15 @@ const uint8_t NO_ITEM = 0xFF;
 const uint8_t MAX_ITEMS = 48;
 const uint8_t MAX_OWNED = 99;
 const uint8_t UNARMED_DIE_SIDES = 3;
+const uint8_t MAX_CHARACTERS = 3;  // as many as fit on the first screen
 const uint8_t MAX_MONSTERS = 24;
+const char IMAGE_DIRECTORY[] = CYD_APP_ASSETPATH;
+const int IMAGE_SIZE = 100;      // images may not be larger than this
+const int MIN_IMAGE_SIZE = 16;
+const uint16_t DEFAULT_FRAME_MS = 125;  // for GIFs that do not set a time
+const uint16_t STILL_ACTION_MS = 3000;  // time for an action without a GIF
+const uint8_t MAX_GIF_FAILURES = 3;     // then the still is used instead
+const uint8_t PROBLEM_ROWS = 14;
 const uint8_t MAX_DROPS = 6;
 const uint8_t MAX_TRADE_ITEMS = 4;
 const uint8_t HIT_DIE_SIDES = 20;
@@ -73,9 +87,9 @@ const uint16_t STORE_LIST_WIDTH = 276;
 const size_t STORE_LINE_CHARS = 50;
 const char SPELL_CASTER[] = "Wizard";  // the only character sold spells
 const char SPECIAL_STORE_KEY[] = "dragon scale";  // opens the special shop
-const char SAVE_DIRECTORY[] = "/FWD";     // on the SD card
+const char SAVE_DIRECTORY[] = CYD_APP_ASSETPATH;  // on the SD card
 const char SAVE_EXTENSION[] = ".sav";
-const char SAVE_TEMP_PATH[] = "/FWD/save.tmp";
+const char SAVE_TEMP_PATH[] = CYD_APP_ASSETPATH "/save.tmp";
 const size_t MAX_SAVE_SIZE = 8192;
 const size_t MAX_NAME_LENGTH = 14;  // fits under the picture
 const uint8_t SAVE_ROWS = 7;
@@ -89,6 +103,7 @@ const uint8_t SKILL_FIGHTING = 2;
 const char *const SKILL_NAMES[SKILL_COUNT] = {"Magic", "Theft", "Fighting"};
 
 enum class Screen : uint8_t {
+    ImageProblems,
     CharacterSelection,
     LoadGame,
     NameEntry,
@@ -101,13 +116,21 @@ enum class Screen : uint8_t {
     GameOver
 };
 
-struct CharacterMetadata {
-    bool player;
-    const char *nameInFlash;
+// What is happening on the battle screen. Every step except Choosing shows
+// a message, and nextCombatStep() decides what comes after it.
+enum class CombatStep : uint8_t {
+    Choosing,      // waiting for the player to choose an action
+    Notice,        // a message that does not use a turn
+    PlayerTurn,
+    MonsterTurn,
+    MonsterDies,
+    PlayerWins,
+    PlayerDies
+};
+
+struct Character {
+    char name[NAME_BUFFER_SIZE];
     uint8_t startingHp;
-    uint16_t width;
-    uint16_t height;
-    const uint16_t *bitmap;
 };
 
 struct Button {
@@ -171,7 +194,6 @@ struct Monster {
     uint8_t drops[MAX_DROPS];
     uint8_t dropCount;
     uint8_t poisonSpell;  // spell a hit applies to the player, or NO_ITEM
-    uint8_t artIndex;     // NO_CHARACTER = no image yet
     uint16_t frequency;   // chance compared with the other monsters
     uint32_t gold;
     uint32_t xp;
@@ -198,11 +220,9 @@ struct GameState {
     char characterName[MAX_NAME_LENGTH + 1];  // typed in by the player
     char monsterName[NAME_BUFFER_SIZE];
     char combatMessage[MESSAGE_BUFFER_SIZE];
-    uint32_t combatMessageStartedAt;
-    bool combatMessageActive;
-    bool counterattackPending;
-    bool transitionPending;
-    Screen transitionTarget;
+    CombatStep combatStep;
+    uint32_t combatStepStartedAt;
+    uint8_t deathVersion;  // which "dies" animation the monster played
     uint32_t gold;
     uint32_t xp;  // also sets the level, see playerLevel()
     uint32_t monsterGold;
@@ -228,55 +248,12 @@ StoreItem items[MAX_ITEMS];
 uint8_t itemCount = 0;
 uint8_t profilePage = 0;
 char trainingMessage[48];
-uint8_t playableIndices[FWD_COUNT];
+Character characters[MAX_CHARACTERS];
 Monster monsters[MAX_MONSTERS];
-uint8_t playableCount = 0;
+uint8_t characterCount = 0;
 uint8_t monsterCount = 0;
 bool touchWasDown = false;
 uint32_t lastTouchTime = 0;
-uint16_t bitmapRow[SCREEN_WIDTH];
-
-CharacterMetadata readCharacterMetadata(uint8_t index) {
-    const CharacterItem *item = &fwd_character[index];
-    CharacterMetadata metadata;
-    metadata.player = pgm_read_byte(&item->player) != 0;
-    metadata.nameInFlash = reinterpret_cast<const char *>(
-        pgm_read_ptr(&item->name));
-    metadata.startingHp = pgm_read_byte(&item->starting_hp);
-    metadata.width = pgm_read_word(&item->width);
-    metadata.height = pgm_read_word(&item->height);
-    metadata.bitmap = reinterpret_cast<const uint16_t *>(
-        pgm_read_ptr(&item->bitmap));
-    return metadata;
-}
-
-void copyCharacterName(uint8_t index, char *destination, size_t capacity) {
-    if (capacity == 0) {
-        return;
-    }
-
-    CharacterMetadata metadata = readCharacterMetadata(index);
-    size_t position = 0;
-    while (position + 1 < capacity) {
-        char character = static_cast<char>(
-            pgm_read_byte(metadata.nameInFlash + position));
-        destination[position++] = character;
-        if (character == '\0') {
-            return;
-        }
-    }
-    destination[capacity - 1] = '\0';
-}
-
-void collectCharacterIndices() {
-    playableCount = 0;
-    for (uint8_t index = 0; index < FWD_COUNT; ++index) {
-        CharacterMetadata metadata = readCharacterMetadata(index);
-        if (metadata.player) {
-            playableIndices[playableCount++] = index;
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Game data: src/FWD/*.csv is built into the app (see board_build.embed_files
@@ -619,16 +596,33 @@ void givePlayerStartingItems() {
     }
 }
 
-// Starting HP from characters.csv. The value stored with the artwork is only
-// used if the character has no valid HP there.
-uint8_t characterStartingHp(uint8_t index) {
-    char name[NAME_BUFFER_SIZE];
-    copyCharacterName(index, name, sizeof(name));
-    uint32_t hp = 0;
-    if (findCsvRow(charactersCsvStart, charactersCsvEnd, name, csvRow)) {
-        hp = std::min<uint32_t>(255, parseNumber(csvRow.fields[2]));
+void loadCharacters() {
+    const char *cursor = charactersCsvStart;
+    characterCount = 0;
+    readCsvRow(cursor, charactersCsvEnd, csvRow);  // header
+    while (readCsvRow(cursor, charactersCsvEnd, csvRow)) {
+        if (csvRow.fields[0][0] == '\0') {
+            continue;
+        }
+        if (characterCount == MAX_CHARACTERS) {
+            Serial.println("CSV: too many characters for the first screen");
+            break;
+        }
+        // Type, Inventory, Hit Points, Gold, Skill
+        Character &character = characters[characterCount++];
+        snprintf(character.name, sizeof(character.name), "%s",
+            csvRow.fields[0]);
+        character.startingHp = constrain(parseNumber(csvRow.fields[2]), 1, 255);
     }
-    return hp > 0 ? hp : readCharacterMetadata(index).startingHp;
+}
+
+uint8_t findCharacter(const char *name) {
+    for (uint8_t index = 0; index < characterCount; ++index) {
+        if (strcasecmp(characters[index].name, name) == 0) {
+            return index;
+        }
+    }
+    return NO_CHARACTER;
 }
 
 // Total skill bonus from the spells the player knows.
@@ -656,18 +650,6 @@ void formatSkill(char *text, size_t capacity, uint8_t skill) {
     }
 }
 
-uint8_t findArt(const char *name, bool player) {
-    char artName[NAME_BUFFER_SIZE];
-    for (uint8_t index = 0; index < FWD_COUNT; ++index) {
-        copyCharacterName(index, artName, sizeof(artName));
-        if (readCharacterMetadata(index).player == player &&
-            strcasecmp(artName, name) == 0) {
-            return index;
-        }
-    }
-    return NO_CHARACTER;
-}
-
 // Call after loadItems(), because drops are looked up in the item list.
 void loadMonsters() {
     const char *cursor = monstersCsvStart;
@@ -693,7 +675,6 @@ void loadMonsters() {
         monster.xp = std::min(MAX_XP, parseNumber(csvRow.fields[7]));
         monster.frequency =
             std::min<uint32_t>(1000, parseNumber(csvRow.fields[9]));
-        monster.artIndex = findArt(monster.name, false);
 
         // Notes are ignored unless they name a poison spell
         monster.poisonSpell = findItem(csvRow.fields[8]);
@@ -736,71 +717,716 @@ void drawTextCenteredInCell(const char *text, int left, int width, int y,
     tft.print(text);
 }
 
-void fitImageDimensions(const CharacterMetadata &metadata, int maxWidth,
-    int maxHeight, int &drawWidth, int &drawHeight) {
-    if (metadata.width == 0 || metadata.height == 0) {
-        drawWidth = 0;
-        drawHeight = 0;
-        return;
-    }
+uint32_t randomBelow(uint32_t upperExclusive) {
+    uint32_t threshold = (0U - upperExclusive) % upperExclusive;
+    uint32_t value;
+    do {
+        value = esp_random();
+    } while (value < threshold);
+    return value % upperExclusive;
+}
 
-    if (maxWidth * metadata.height <= maxHeight * metadata.width) {
-        drawWidth = maxWidth;
-        drawHeight = std::max(1, static_cast<int>(
-            metadata.height * maxWidth / metadata.width));
-    } else {
-        drawHeight = maxHeight;
-        drawWidth = std::max(1, static_cast<int>(
-            metadata.width * maxHeight / metadata.height));
+// ---------------------------------------------------------------------------
+// Images: GIF and PNG files in IMAGE_DIRECTORY on the SD card. An image is
+// never scaled, so it has to fit in an IMAGE_SIZE x IMAGE_SIZE box.
+//
+//   rat.gif       attacks and waiting, can be played as a loop
+//   rat_dies.gif  the rat is defeated
+//   rat_wins.gif  the rat wins
+//
+// Each GIF has a PNG of its last frame with the same name. A number at the end
+// (rat_dies2.gif) adds another version, and one of the versions is picked at
+// random. A space in a name is written as _ (cave_spider.gif).
+// ---------------------------------------------------------------------------
+
+enum class Action : uint8_t { Default, Dies, Wins };
+const uint8_t ACTION_COUNT = 3;
+const char *const ACTION_SUFFIXES[ACTION_COUNT] = {"", "_dies", "_wins"};
+
+struct ImageFile {
+    std::string name;  // empty if there is no usable file
+    bool found;        // on the card, usable or not
+    uint16_t width;
+    uint16_t height;
+};
+
+// A GIF and the PNG that belongs to it
+struct ImageVersion {
+    uint16_t number;  // 0 = no number in the name, otherwise the number + 1
+    ImageFile gif;
+    ImageFile png;
+    uint8_t gifFailures;
+};
+
+struct Actor {
+    char imageName[NAME_BUFFER_SIZE];  // the name with _ for each space
+    std::vector<ImageVersion> versions[ACTION_COUNT];
+};
+
+struct ImageBox {  // top left corner of an IMAGE_SIZE x IMAGE_SIZE area
+    int x;
+    int y;
+};
+
+struct Playback {
+    bool active;       // an animation, or a still in place of one
+    bool gifOpen;
+    bool atLastFrame;
+    bool loop;
+    bool finished;     // played through once
+    uint8_t actor;
+    Action action;
+    uint8_t version;
+    ImageBox box;
+    uint32_t nextFrameAt;
+};
+
+Actor actors[MAX_CHARACTERS + MAX_MONSTERS];  // the characters come first
+uint8_t actorCount = 0;
+std::vector<std::string> imageProblems;
+Playback playback = {};
+
+PNG pngDecoder;
+File pngFile;
+AnimatedGIF gifDecoder;
+File gifFile;
+uint16_t pngLine[IMAGE_SIZE];
+uint16_t *imageCanvas = nullptr;  // one box, allocated once at startup
+int imageLeft = 0;                // where the image is inside the box
+int imageTop = 0;
+bool gifFrameStarting = false;
+struct {
+    int x;
+    int y;
+    int width;
+    int height;
+} gifClearArea = {};  // to be cleared before the next frame
+
+uint8_t monsterActor(uint8_t monsterIndex) {
+    return characterCount + monsterIndex;
+}
+
+// Expects the SPI bus to be on the SD card.
+void closeGif() {
+    if (playback.gifOpen) {
+        gifDecoder.close();
+        playback.gifOpen = false;
     }
 }
 
-void drawScaledBitmap(const CharacterMetadata &metadata, int x, int y,
-    int drawWidth, int drawHeight) {
-    for (int outputY = 0; outputY < drawHeight; ++outputY) {
-        int sourceY = outputY * metadata.height / drawHeight;
-        int outputX = 0;
-        while (outputX < drawWidth) {
-            int sourceX = outputX * metadata.width / drawWidth;
-            uint16_t color = pgm_read_word(
-                metadata.bitmap +
-                static_cast<size_t>(sourceY) * metadata.width + sourceX);
-            if (color == TRANSPARENT) {
-                ++outputX;
-                continue;
+// Runs an action that uses the SD card. If it fails, the card is mounted again
+// and the action gets one more try, because the card may have been swapped.
+// The card shares its SPI bus with the touchscreen, so touch is off meanwhile.
+template <typename CardAction>
+bool withSdCard(CardAction action) {
+    for (uint8_t attempt = 0; attempt < 2; ++attempt) {
+        if (!sdCardMounted) {
+            closeGif();
+            SD.end();
+            initSdCard();
+            if (!sdCardMounted) {
+                break;
             }
+        }
+        bool done = selectSdBus() && action();
+        selectTouchBus();
+        if (done) {
+            return true;
+        }
+        sdCardMounted = false;
+    }
+    selectTouchBus();
+    return false;
+}
 
-            int runStart = outputX;
-            int runLength = 0;
-            while (outputX < drawWidth && runLength < SCREEN_WIDTH) {
-                sourceX = outputX * metadata.width / drawWidth;
-                color = pgm_read_word(
-                    metadata.bitmap +
-                    static_cast<size_t>(sourceY) * metadata.width + sourceX);
-                if (color == TRANSPARENT) {
-                    break;
-                }
-                bitmapRow[runLength++] = color;
-                ++outputX;
-            }
-            tft.drawRGBBitmap(x + runStart, y + outputY, bitmapRow,
-                runLength, 1);
+void *pngOpen(const char *filename, int32_t *size) {
+    pngFile = SD.open(filename, FILE_READ);
+    if (!pngFile) {
+        *size = 0;
+        return nullptr;
+    }
+    *size = static_cast<int32_t>(pngFile.size());
+    return &pngFile;
+}
+
+void imageClose(void *handle) {
+    File *file = static_cast<File *>(handle);
+    if (file != nullptr && *file) {
+        file->close();
+    }
+}
+
+int32_t pngRead(PNGFILE *file, uint8_t *buffer, int32_t length) {
+    File *source = static_cast<File *>(file->fHandle);
+    return source != nullptr && *source ? source->read(buffer, length) : 0;
+}
+
+int32_t pngSeek(PNGFILE *file, int32_t position) {
+    File *source = static_cast<File *>(file->fHandle);
+    if (source == nullptr || !*source || position < 0) {
+        return 0;
+    }
+    return source->seek(static_cast<uint32_t>(position)) ? 1 : 0;
+}
+
+int pngDraw(PNGDRAW *draw) {
+    int row = imageTop + draw->y;
+    if (row < 0 || row >= IMAGE_SIZE || imageLeft + draw->iWidth > IMAGE_SIZE) {
+        return 0;
+    }
+    // Transparent pixels get the background color
+    pngDecoder.getLineAsRGB565(draw, pngLine, PNG_RGB565_LITTLE_ENDIAN,
+        SCREEN_BACKGROUND_RGB);
+    std::copy(pngLine, pngLine + draw->iWidth,
+        imageCanvas + row * IMAGE_SIZE + imageLeft);
+    return 1;
+}
+
+void *gifOpen(const char *filename, int32_t *size) {
+    gifFile = SD.open(filename, FILE_READ);
+    if (!gifFile) {
+        *size = 0;
+        return nullptr;
+    }
+    *size = static_cast<int32_t>(gifFile.size());
+    return &gifFile;
+}
+
+int32_t gifRead(GIFFILE *file, uint8_t *buffer, int32_t length) {
+    File *source = static_cast<File *>(file->fHandle);
+    if (source == nullptr || !*source || length <= 0) {
+        return 0;
+    }
+    int32_t remaining = file->iSize - file->iPos;
+    if (remaining <= 0) {
+        return 0;
+    }
+    int32_t bytesToRead = length;
+    if (remaining < bytesToRead) {
+        bytesToRead = remaining - 1;
+    }
+    if (bytesToRead <= 0) {
+        return 0;
+    }
+    int32_t bytesRead = static_cast<int32_t>(source->read(
+        buffer, static_cast<size_t>(bytesToRead)));
+    file->iPos = static_cast<int32_t>(source->position());
+    return bytesRead;
+}
+
+int32_t gifSeek(GIFFILE *file, int32_t position) {
+    File *source = static_cast<File *>(file->fHandle);
+    if (source == nullptr || !*source || position < 0 ||
+        !source->seek(static_cast<uint32_t>(position))) {
+        return -1;
+    }
+    file->iPos = static_cast<int32_t>(source->position());
+    return file->iPos;
+}
+
+// Draws one line of a frame, leaving out its transparent pixels.
+void gifDraw(GIFDRAW *draw) {
+    int left = imageLeft + draw->iX;
+    int top = imageTop + draw->iY;
+    int width = std::min<int>(draw->iWidth, IMAGE_SIZE - left);
+
+    if (gifFrameStarting) {
+        // Remove the previous frame if it asked for that
+        for (int y = 0; y < gifClearArea.height; ++y) {
+            std::fill_n(imageCanvas + (gifClearArea.y + y) * IMAGE_SIZE +
+                gifClearArea.x, gifClearArea.width, SCREEN_BACKGROUND);
+        }
+        gifClearArea = {};
+        if (draw->ucDisposalMethod >= 2 && width > 0 && top < IMAGE_SIZE) {
+            gifClearArea = {left, top, width,
+                std::min<int>(draw->iHeight, IMAGE_SIZE - top)};
+        }
+        gifFrameStarting = false;
+    }
+
+    int row = top + draw->y;
+    if (row >= IMAGE_SIZE) {
+        return;
+    }
+    uint16_t *destination = imageCanvas + row * IMAGE_SIZE + left;
+    for (int x = 0; x < width; ++x) {
+        uint8_t pixel = draw->pPixels[x];
+        if (!draw->ucHasTransparency || pixel != draw->ucTransparent) {
+            destination[x] = draw->pPalette[pixel];
         }
     }
 }
 
-void drawCharacterInArea(uint8_t index, int x, int y, int maxWidth,
-    int maxHeight) {
-    CharacterMetadata metadata = readCharacterMetadata(index);
-    int drawWidth = 0;
-    int drawHeight = 0;
-    fitImageDimensions(metadata, maxWidth, maxHeight, drawWidth, drawHeight);
-    if (drawWidth == 0 || drawHeight == 0) {
+void clearImageCanvas() {
+    std::fill_n(imageCanvas, IMAGE_SIZE * IMAGE_SIZE, SCREEN_BACKGROUND);
+    gifClearArea = {};
+}
+
+// Smaller images stand in the middle of the bottom edge of the box.
+void placeImage(const ImageFile &image) {
+    imageLeft = (IMAGE_SIZE - image.width) / 2;
+    imageTop = IMAGE_SIZE - image.height;
+    clearImageCanvas();
+}
+
+void pushImageCanvas(const ImageBox &box) {
+    tft.drawRGBBitmap(box.x, box.y, imageCanvas, IMAGE_SIZE, IMAGE_SIZE);
+}
+
+std::string imagePath(const ImageFile &image) {
+    return std::string(IMAGE_DIRECTORY) + "/" + image.name;
+}
+
+// Expects the SPI bus to be on the SD card.
+bool drawPng(const ImageFile &image, const ImageBox &box) {
+    if (image.name.empty() || imageCanvas == nullptr) {
+        return false;
+    }
+    std::string path = imagePath(image);
+    if (pngDecoder.open(path.c_str(), pngOpen, imageClose, pngRead, pngSeek,
+            pngDraw) != PNG_SUCCESS) {
+        imageClose(&pngFile);
+        return false;
+    }
+    bool drawn = false;
+    if (pngDecoder.getWidth() == image.width &&
+        pngDecoder.getHeight() == image.height) {
+        placeImage(image);
+        drawn = pngDecoder.decode(nullptr, 0) == PNG_SUCCESS;
+    }
+    pngDecoder.close();
+    if (drawn) {
+        pushImageCanvas(box);
+    }
+    return drawn;
+}
+
+// Expects the SPI bus to be on the SD card.
+bool drawNextGifFrame() {
+    gifFrameStarting = true;
+    int frameDelay = 0;
+    int result = gifDecoder.playFrame(false, &frameDelay);
+    int error = gifDecoder.getLastError();
+    // Data after the last frame is reported as an empty frame, not a failure
+    if (result < 0 || (error != GIF_SUCCESS && error != GIF_EMPTY_FRAME)) {
+        return false;
+    }
+    if (error == GIF_SUCCESS) {
+        pushImageCanvas(playback.box);
+    }
+    playback.atLastFrame = result == 0;
+
+    // Keep a steady rate, unless reading the card cannot keep up
+    playback.nextFrameAt += error != GIF_SUCCESS ? 0
+        : frameDelay > 0 ? frameDelay : DEFAULT_FRAME_MS;
+    if (static_cast<int32_t>(millis() - playback.nextFrameAt) > 0) {
+        playback.nextFrameAt = millis();
+    }
+    return true;
+}
+
+// Opens a GIF and draws its first frame. Expects the bus to be on the SD card.
+bool startGif(const ImageFile &image) {
+    if (image.name.empty() || imageCanvas == nullptr) {
+        return false;
+    }
+    std::string path = imagePath(image);
+    if (!gifDecoder.open(path.c_str(), gifOpen, imageClose, gifRead, gifSeek,
+            gifDraw)) {
+        imageClose(&gifFile);
+        return false;
+    }
+    playback.gifOpen = true;
+    placeImage(image);
+    playback.nextFrameAt = millis();
+    if (gifDecoder.getCanvasWidth() != image.width ||
+        gifDecoder.getCanvasHeight() != image.height || !drawNextGifFrame()) {
+        closeGif();
+        return false;
+    }
+    return true;
+}
+
+void drawImagePlaceholder(const ImageBox &box) {
+    tft.fillRect(box.x, box.y, IMAGE_SIZE, IMAGE_SIZE, SCREEN_BACKGROUND);
+    tft.drawRect(box.x, box.y, IMAGE_SIZE, IMAGE_SIZE, DISABLED_GREY);
+    drawTextCenteredInCell("no image", box.x, IMAGE_SIZE, box.y + 46, 1,
+        ILI9341_WHITE);
+}
+
+// True if at least one PNG was found, so it is worth reading the card.
+bool hasStill(uint8_t actor, Action action) {
+    for (const ImageVersion &version :
+        actors[actor].versions[static_cast<uint8_t>(action)]) {
+        if (!version.png.name.empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Draws a version's PNG or, failing that, the best replacement for it.
+// Expects the SPI bus to be on the SD card.
+bool drawStillFromCard(uint8_t actor, Action action, uint8_t version,
+    const ImageBox &box) {
+    const std::vector<ImageVersion> &versions =
+        actors[actor].versions[static_cast<uint8_t>(action)];
+    if (version < versions.size() && drawPng(versions[version].png, box)) {
+        return true;
+    }
+    for (size_t other = 0; other < versions.size(); ++other) {
+        if (other != version && drawPng(versions[other].png, box)) {
+            return true;
+        }
+    }
+    return action != Action::Default &&
+        drawStillFromCard(actor, Action::Default, 0, box);
+}
+
+// Draws a still image. Stop the animation first: they share the canvas.
+void drawStill(uint8_t actor, Action action, uint8_t version,
+    const ImageBox &box) {
+    bool available = hasStill(actor, action) ||
+        hasStill(actor, Action::Default);
+    if (!available || !withSdCard([&]() {
+            return drawStillFromCard(actor, action, version, box);
+        })) {
+        drawImagePlaceholder(box);
+    }
+}
+
+void stopAnimation() {
+    if (playback.gifOpen) {
+        selectSdBus();
+        closeGif();
+        selectTouchBus();
+    }
+    playback.active = false;
+}
+
+// Picks one of the versions that have a working GIF, or the first one.
+uint8_t chooseVersion(uint8_t actor, Action action) {
+    const std::vector<ImageVersion> &versions =
+        actors[actor].versions[static_cast<uint8_t>(action)];
+    uint8_t choice = 0;
+    uint8_t usable = 0;
+    for (uint8_t version = 0; version < versions.size(); ++version) {
+        if (!versions[version].gif.name.empty() &&
+            versions[version].gifFailures < MAX_GIF_FAILURES &&
+            (++usable == 1 || randomBelow(usable) == 0)) {
+            choice = version;
+        }
+    }
+    return choice;
+}
+
+// Plays an animation once or as a loop. Without a working GIF, the still image
+// takes its place for STILL_ACTION_MS.
+void playAnimation(uint8_t actor, Action action, const ImageBox &box,
+    bool loop) {
+    stopAnimation();
+    playback.active = true;
+    playback.atLastFrame = false;
+    playback.finished = false;
+    playback.loop = loop;
+    playback.actor = actor;
+    playback.action = action;
+    playback.version = chooseVersion(actor, action);
+    playback.box = box;
+
+    std::vector<ImageVersion> &versions =
+        actors[actor].versions[static_cast<uint8_t>(action)];
+    if (playback.version < versions.size()) {
+        ImageVersion &version = versions[playback.version];
+        if (!version.gif.name.empty() &&
+            version.gifFailures < MAX_GIF_FAILURES) {
+            if (withSdCard([&]() { return startGif(version.gif); })) {
+                return;
+            }
+            if (sdCardMounted || withSdCard([]() {
+                    return SD.exists(IMAGE_DIRECTORY);
+                })) {
+                ++version.gifFailures;  // the file is bad, not the card
+            }
+            Serial.printf("Images: cannot play %s\n",
+                version.gif.name.c_str());
+        }
+    }
+    drawStill(actor, action, playback.version, box);
+    playback.nextFrameAt = millis() + STILL_ACTION_MS;
+}
+
+// Shows the next frame when it is due.
+void updateAnimation() {
+    if (!playback.active ||
+        static_cast<int32_t>(millis() - playback.nextFrameAt) < 0) {
         return;
     }
-    int drawX = x + (maxWidth - drawWidth) / 2;
-    int drawY = y + (maxHeight - drawHeight) / 2;
-    drawScaledBitmap(metadata, drawX, drawY, drawWidth, drawHeight);
+    if (!playback.gifOpen) {
+        playback.finished = true;
+        return;
+    }
+    if (playback.atLastFrame) {  // it has been shown for its full time
+        playback.finished = true;
+        if (!playback.loop) {
+            return;
+        }
+        if (actors[playback.actor].versions[
+                static_cast<uint8_t>(playback.action)].size() > 1) {
+            playAnimation(playback.actor, playback.action, playback.box, true);
+            return;
+        }
+    }
+    selectSdBus();
+    if (playback.atLastFrame) {
+        gifDecoder.reset();
+        clearImageCanvas();
+    }
+    bool drawn = drawNextGifFrame();
+    if (!drawn) {
+        closeGif();
+    }
+    selectTouchBus();
+    if (!drawn) {
+        actors[playback.actor].versions[static_cast<uint8_t>(playback.action)]
+            [playback.version].gifFailures++;
+        drawStill(playback.actor, playback.action, playback.version,
+            playback.box);
+        playback.nextFrameAt = millis() + STILL_ACTION_MS;
+    }
+}
+
+bool hasExtension(const char *name, const char *extension) {
+    const char *dot = strrchr(name, '.');
+    return dot != nullptr && strcasecmp(dot, extension) == 0;
+}
+
+// Matches a name without its extension, such as Cave_Spider_dies2.
+bool matchImageName(const char *name, const char *imageName, uint8_t &action,
+    uint16_t &number) {
+    size_t length = strlen(imageName);
+    if (length == 0 || strncasecmp(name, imageName, length) != 0) {
+        return false;
+    }
+    name += length;
+    action = 0;
+    for (uint8_t index = 1; index < ACTION_COUNT; ++index) {
+        size_t suffixLength = strlen(ACTION_SUFFIXES[index]);
+        if (strncasecmp(name, ACTION_SUFFIXES[index], suffixLength) == 0) {
+            action = index;
+            name += suffixLength;
+            break;
+        }
+    }
+    number = 0;
+    if (*name == '\0') {
+        return true;
+    }
+    if (strlen(name) > 3 || strspn(name, "0123456789") != strlen(name)) {
+        return false;
+    }
+    number = atoi(name) + 1;
+    return true;
+}
+
+// Reads the size of a GIF or PNG and looks for problems. Returns false if the
+// image cannot be used.
+bool checkImageFile(File &file, ImageFile &image, bool isGif) {
+    const char *name = image.name.c_str();
+    char text[96];
+    uint8_t header[29] = {};
+    uint8_t ending[8] = {};
+    size_t size = file.size();
+    bool readable = size > sizeof(header) &&
+        static_cast<size_t>(file.read(header, sizeof(header))) ==
+            sizeof(header) &&
+        file.seek(size - sizeof(ending)) &&
+        static_cast<size_t>(file.read(ending, sizeof(ending))) ==
+            sizeof(ending);
+    if (!readable || (isGif ? memcmp(header, "GIF8", 4) != 0
+            : memcmp(header, "\x89PNG\r\n\x1a\n", 8) != 0 ||
+                memcmp(header + 12, "IHDR", 4) != 0)) {
+        snprintf(text, sizeof(text), "Not a %s image: %s",
+            isGif ? "GIF" : "PNG", name);
+        imageProblems.push_back(text);
+        return false;
+    }
+
+    uint32_t width = 0;
+    uint32_t height = 0;
+    if (isGif) {
+        width = header[6] | header[7] << 8;
+        height = header[8] | header[9] << 8;
+    } else {
+        for (uint8_t index = 0; index < 4; ++index) {
+            width = width << 8 | header[16 + index];
+            height = height << 8 | header[20 + index];
+        }
+    }
+    if (width > IMAGE_SIZE || height > IMAGE_SIZE || width < MIN_IMAGE_SIZE ||
+        height < MIN_IMAGE_SIZE) {
+        snprintf(text, sizeof(text), "%s, %lux%lu: %s",
+            width > IMAGE_SIZE || height > IMAGE_SIZE
+                ? "Too large" : "Too small",
+            static_cast<unsigned long>(width),
+            static_cast<unsigned long>(height), name);
+        imageProblems.push_back(text);
+        return false;
+    }
+    if (!isGif && (header[24] > 8 || header[28] != 0)) {
+        snprintf(text, sizeof(text), "%s PNG not supported: %s",
+            header[24] > 8 ? "16-bit" : "Interlaced", name);
+        imageProblems.push_back(text);
+        return false;
+    }
+    // A file that was not copied completely has no end marker. It may still
+    // work in part, so it is only reported.
+    if (isGif ? ending[7] != 0x3B : memcmp(ending, "IEND", 4) != 0) {
+        snprintf(text, sizeof(text), "Incomplete file: %s", name);
+        imageProblems.push_back(text);
+    }
+    image.width = width;
+    image.height = height;
+    return true;
+}
+
+// Adds a file to the character or monster it belongs to.
+void addImageFile(File &file, const char *name) {
+    bool isGif = hasExtension(name, ".gif");
+    std::string stem(name, strrchr(name, '.') - name);
+    for (uint8_t index = 0; index < actorCount &&
+        (isGif || hasExtension(name, ".png")); ++index) {
+        uint8_t action = 0;
+        uint16_t number = 0;
+        if (!matchImageName(stem.c_str(), actors[index].imageName, action,
+                number)) {
+            continue;
+        }
+        std::vector<ImageVersion> &versions = actors[index].versions[action];
+        size_t position = 0;
+        while (position < versions.size() &&
+            versions[position].number < number) {
+            ++position;
+        }
+        if (position == versions.size() ||
+            versions[position].number != number) {
+            ImageVersion version = {};
+            version.number = number;
+            versions.insert(versions.begin() + position, version);
+        }
+        ImageFile &image =
+            isGif ? versions[position].gif : versions[position].png;
+        image.found = true;
+        image.name = name;
+        if (!checkImageFile(file, image, isGif)) {
+            image.name.clear();
+        }
+        return;
+    }
+    imageProblems.push_back(std::string("Not used: ") + name);
+}
+
+// Expects the SPI bus to be on the SD card.
+bool scanImageDirectory() {
+    imageProblems.clear();
+    for (uint8_t index = 0; index < actorCount; ++index) {
+        for (std::vector<ImageVersion> &versions : actors[index].versions) {
+            versions.clear();
+        }
+    }
+    File directory = SD.open(IMAGE_DIRECTORY);
+    if (!directory) {
+        return false;
+    }
+    for (File file = directory.openNextFile(); file;
+        file = directory.openNextFile()) {
+        const char *slash = strrchr(file.name(), '/');
+        const char *name = slash == nullptr ? file.name() : slash + 1;
+        if (!file.isDirectory() && name[0] != '.' &&
+            (hasExtension(name, ".gif") || hasExtension(name, ".png") ||
+                hasExtension(name, ".jpg") || hasExtension(name, ".jpeg") ||
+                hasExtension(name, ".bmp"))) {
+            addImageFile(file, name);
+        }
+        file.close();
+    }
+    directory.close();
+    return true;
+}
+
+// Reports the files that should exist but do not, and GIFs that do not have
+// the same size as their PNG.
+void checkExpectedImages() {
+    std::vector<std::string> missing;
+    char text[96];
+    for (uint8_t index = 0; index < actorCount; ++index) {
+        for (uint8_t action = 0; action < ACTION_COUNT; ++action) {
+            std::string base = std::string(actors[index].imageName) +
+                ACTION_SUFFIXES[action];
+            std::vector<ImageVersion> &versions =
+                actors[index].versions[action];
+            if (versions.empty() || versions[0].number != 0) {
+                missing.push_back("Missing: " + base + ".gif");
+                missing.push_back("Missing: " + base + ".png");
+            }
+            for (const ImageVersion &version : versions) {
+                std::string name = base;
+                if (version.number > 0) {
+                    snprintf(text, sizeof(text), "%u",
+                        static_cast<unsigned>(version.number - 1));
+                    name += text;
+                }
+                if (!version.gif.found) {
+                    missing.push_back("Missing: " + name + ".gif");
+                }
+                if (!version.png.found) {
+                    missing.push_back("Missing: " + name + ".png");
+                }
+                if (!version.gif.name.empty() && !version.png.name.empty() &&
+                    (version.gif.width != version.png.width ||
+                        version.gif.height != version.png.height)) {
+                    imageProblems.push_back("GIF and PNG sizes differ: " +
+                        name);
+                }
+            }
+        }
+    }
+    imageProblems.insert(imageProblems.begin(), missing.begin(),
+        missing.end());
+}
+
+void setActorName(uint8_t index, const char *name) {
+    snprintf(actors[index].imageName, sizeof(actors[index].imageName), "%s",
+        name);
+    std::replace(actors[index].imageName,
+        actors[index].imageName + strlen(actors[index].imageName), ' ', '_');
+}
+
+// Finds the images of every character and monster and lists the problems in
+// imageProblems. Call after loadCharacters() and loadMonsters().
+void findImages() {
+    actorCount = characterCount + monsterCount;
+    for (uint8_t index = 0; index < characterCount; ++index) {
+        setActorName(index, characters[index].name);
+    }
+    for (uint8_t index = 0; index < monsterCount; ++index) {
+        setActorName(monsterActor(index), monsters[index].name);
+    }
+    if (withSdCard(scanImageDirectory)) {
+        checkExpectedImages();
+    } else {
+        // Do not list every single file
+        initSdCard();
+        imageProblems.assign(1, sdCardMounted
+            ? std::string("No folder ") + IMAGE_DIRECTORY + " on the SD card"
+            : std::string("SD card not available"));
+    }
+    if (imageCanvas == nullptr) {
+        imageProblems.push_back("Not enough memory to show images");
+    }
+    for (const std::string &problem : imageProblems) {
+        Serial.printf("Images: %s\n", problem.c_str());
+    }
 }
 
 void drawButton(const Button &button, const char *label, uint16_t fillColor,
@@ -860,7 +1486,7 @@ Button runButton() {
 }
 
 Button playAgainButton() {
-    Button button = {80, 177, 160, 34};
+    Button button = {80, 192, 160, 34};
     return button;
 }
 
@@ -873,31 +1499,27 @@ void drawCharacterSelectionScreen() {
     tft.fillScreen(SCREEN_BACKGROUND);
     drawCenteredText("CHOOSE A CHARACTER", 8, 2, ILI9341_WHITE);
 
-    if (playableCount == 0) {
+    if (characterCount == 0) {
         drawCenteredText("NO PLAYABLE CHARACTERS", 100, 1, ILI9341_RED);
         return;
     }
 
-    int cellWidth = SCREEN_WIDTH / playableCount;
-    for (uint8_t slot = 0; slot < playableCount; ++slot) {
+    int cellWidth = SCREEN_WIDTH / characterCount;
+    for (uint8_t slot = 0; slot < characterCount; ++slot) {
         int cellLeft = slot * cellWidth;
         int cellRight = (slot + 1) * cellWidth;
         int actualWidth = cellRight - cellLeft;
-        int cardLeft = cellLeft + 4;
-        int cardWidth = actualWidth - 8;
+        int cardLeft = cellLeft + 1;
+        int cardWidth = actualWidth - 2;
         tft.drawRect(cardLeft, 30, cardWidth, 171, ACCENT_CYAN);
-        drawCharacterInArea(playableIndices[slot], cardLeft + 3, 36,
-            cardWidth - 6, 116);
-
-        char name[NAME_BUFFER_SIZE];
-        copyCharacterName(playableIndices[slot], name, sizeof(name));
-        drawTextCenteredInCell(name, cardLeft, cardWidth, 157, 1,
+        ImageBox box = {cardLeft + (cardWidth - IMAGE_SIZE) / 2, 44};
+        drawStill(slot, Action::Default, 0, box);
+        drawTextCenteredInCell(characters[slot].name, cardLeft, cardWidth, 157, 1,
             ILI9341_WHITE);
 
         char hpText[12];
         snprintf(hpText, sizeof(hpText), "%u HP",
-            static_cast<unsigned>(
-                characterStartingHp(playableIndices[slot])));
+            static_cast<unsigned>(characters[slot].startingHp));
         drawTextCenteredInCell(hpText, cardLeft, cardWidth, 174, 1,
             ILI9341_WHITE);
     }
@@ -906,11 +1528,12 @@ void drawCharacterSelectionScreen() {
     drawButton(LOAD_GAME_BUTTON, "LOAD GAME", PLAYER_GREEN, ILI9341_BLACK);
 }
 
+const ImageBox EXPLORE_IMAGE = {110, 34};
+
 void drawExploreScreen() {
     tft.fillScreen(SCREEN_BACKGROUND);
     drawCenteredText("EXPLORE / SHOP", 6, 2, ILI9341_WHITE);
     tft.drawRect(76, 27, 168, 144, ACCENT_CYAN);
-    drawCharacterInArea(game.playerIndex, 84, 30, 152, 108);
     drawTextCenteredInCell(game.characterName, 76, 168, 141, 2,
         ILI9341_WHITE);
 
@@ -931,6 +1554,7 @@ void drawExploreScreen() {
     drawButton(trainingButton(), "SKILLS TRAINING", PLAYER_GREEN,
         ILI9341_BLACK);
     drawButton(SAVE_BUTTON, "SAVE", PLAYER_GREEN, ILI9341_BLACK);
+    playAnimation(game.playerIndex, Action::Default, EXPLORE_IMAGE, true);
 }
 
 uint16_t hpColor(uint8_t currentHp, uint8_t startingHp) {
@@ -1014,51 +1638,98 @@ void drawCombatMessage() {
         COMBAT_MESSAGE_Y + COMBAT_MESSAGE_HEIGHT - 13, 1, DISABLED_GREY);
 }
 
-void drawCombatScreen() {
-    const Monster &monster = monsters[game.monsterIndex];
-    tft.fillScreen(SCREEN_BACKGROUND);
+const ImageBox PLAYER_IMAGE = {35, 28};
+const ImageBox MONSTER_IMAGE = {185, 28};
+
+// Draws one side as a still and plays an animation on the other.
+void drawCombatImages() {
+    uint8_t monster = monsterActor(game.monsterIndex);
+    switch (game.combatStep) {
+        case CombatStep::Choosing:
+        case CombatStep::Notice:
+            drawStill(game.playerIndex, Action::Default, 0, PLAYER_IMAGE);
+            playAnimation(monster, Action::Default, MONSTER_IMAGE, true);
+            break;
+        case CombatStep::PlayerTurn:
+            drawStill(monster, Action::Default, 0, MONSTER_IMAGE);
+            playAnimation(game.playerIndex, Action::Default, PLAYER_IMAGE,
+                false);
+            break;
+        case CombatStep::MonsterTurn:
+            drawStill(game.playerIndex, Action::Default, 0, PLAYER_IMAGE);
+            playAnimation(monster, Action::Default, MONSTER_IMAGE, false);
+            break;
+        case CombatStep::MonsterDies:
+            drawStill(game.playerIndex, Action::Default, 0, PLAYER_IMAGE);
+            playAnimation(monster, Action::Dies, MONSTER_IMAGE, false);
+            game.deathVersion = playback.version;
+            break;
+        case CombatStep::PlayerWins:
+            drawStill(monster, Action::Dies, game.deathVersion,
+                MONSTER_IMAGE);
+            playAnimation(game.playerIndex, Action::Wins, PLAYER_IMAGE,
+                false);
+            break;
+        case CombatStep::PlayerDies:
+            drawStill(monster, Action::Default, 0, MONSTER_IMAGE);
+            playAnimation(game.playerIndex, Action::Dies, PLAYER_IMAGE,
+                false);
+            break;
+    }
+}
+
+// Redraws what changes during a battle. The images are drawn over the old
+// ones, so they do not flicker.
+void updateCombatScreen() {
+    stopAnimation();
+    tft.fillRect(0, 0, SCREEN_WIDTH, HP_BAR_TOP - 2, SCREEN_BACKGROUND);
+    tft.fillRect(0, HP_BAR_TOP - 2, 8, HP_BAR_HEIGHT + 4, SCREEN_BACKGROUND);
+    tft.fillRect(SCREEN_WIDTH - 8, HP_BAR_TOP - 2, 8, HP_BAR_HEIGHT + 4,
+        SCREEN_BACKGROUND);
     drawHpIndicator(true, game.playerHp, game.playerStartingHp);
     drawHpIndicator(false, game.monsterHp, game.monsterStartingHp);
+    tft.fillRect(8, 144, SCREEN_WIDTH - 16, 14, SCREEN_BACKGROUND);
+    drawCurrentWeapon();
 
-    drawCharacterInArea(game.playerIndex, 20, 26, 130, 102);
-    if (monster.artIndex == NO_CHARACTER) {
-        tft.drawRect(176, 30, 118, 94, DISABLED_GREY);
-        drawTextCenteredInCell("no image yet", 176, 118, 73, 1,
-            ILI9341_WHITE);
+    tft.fillRect(0, 158, SCREEN_WIDTH, SCREEN_HEIGHT - 158,
+        SCREEN_BACKGROUND);
+    if (game.combatStep != CombatStep::Choosing) {
+        drawCombatMessage();
     } else {
-        drawCharacterInArea(monster.artIndex, 170, 26, 130, 102);
+        drawButton(ATTACK_BUTTON, "ATTACK", 0xA145, ILI9341_WHITE);
+        drawButton(WEAPON_BUTTON, "CHANGE WEAPON", 0xA145, ILI9341_WHITE);
+        drawButton(POTION_BUTTON, "USE POTION", 0xA145, ILI9341_WHITE);
+        drawButton(robButton(), "ROB", 0xA145, ILI9341_WHITE);
+        drawButton(runButton(), "RUN", 0xA145, ILI9341_WHITE);
+        if (playerCastsSpells()) {
+            drawButton(CAST_BUTTON, "CAST SPELL", 0xA145, ILI9341_WHITE);
+        }
     }
+    drawCombatImages();
+}
+
+void drawCombatScreen() {
+    tft.fillScreen(SCREEN_BACKGROUND);
     drawTextCenteredInCell(game.playerName, 8, 154, 132, 1, ILI9341_WHITE);
     drawTextCenteredInCell(game.monsterName, 158, 154, 132, 1,
         ILI9341_WHITE);
-    drawCurrentWeapon();
-
-    if (game.combatMessageActive) {
-        drawCombatMessage();
-        return;
-    }
-    drawButton(ATTACK_BUTTON, "ATTACK", 0xA145, ILI9341_WHITE);
-    drawButton(WEAPON_BUTTON, "CHANGE WEAPON", 0xA145, ILI9341_WHITE);
-    drawButton(POTION_BUTTON, "USE POTION", 0xA145, ILI9341_WHITE);
-    drawButton(robButton(), "ROB", 0xA145, ILI9341_WHITE);
-    drawButton(runButton(), "RUN", 0xA145, ILI9341_WHITE);
-    if (playerCastsSpells()) {
-        drawButton(CAST_BUTTON, "CAST SPELL", 0xA145, ILI9341_WHITE);
-    }
+    updateCombatScreen();
 }
 
 void drawGameOverScreen() {
     tft.fillScreen(SCREEN_BACKGROUND);
-    drawCenteredText("GAME OVER", 24, 3, ILI9341_RED);
-    drawTextCenteredInCell(game.playerName, 16, SCREEN_WIDTH - 32, 82, 2,
-        ILI9341_WHITE);
-    drawCenteredText("was defeated by", 112, 1, ILI9341_WHITE);
-    drawTextCenteredInCell(game.monsterName, 16, SCREEN_WIDTH - 32, 136, 2,
-        ILI9341_WHITE);
+    drawCenteredText("GAME OVER", 6, 3, ILI9341_RED);
+    char text[MAX_NAME_LENGTH + 16];
+    snprintf(text, sizeof(text), "%s defeated by", game.characterName);
+    drawCenteredText(text, 36, 2, ILI9341_WHITE);
+    drawCenteredText(game.monsterName, 162, 2, ILI9341_WHITE);
     drawButton(playAgainButton(), "PLAY AGAIN", PLAYER_GREEN,
         ILI9341_BLACK);
+    playAnimation(monsterActor(game.monsterIndex), Action::Wins, {110, 58},
+        false);
 }
 
+void drawImageProblemsScreen();
 void drawLoadScreen();
 void drawNameScreen();
 void drawStoreScreen();
@@ -1067,7 +1738,11 @@ void drawPickerScreen();
 void drawTrainingScreen();
 
 void drawCurrentScreen() {
+    stopAnimation();
     switch (game.screen) {
+        case Screen::ImageProblems:
+            drawImageProblemsScreen();
+            break;
         case Screen::CharacterSelection:
             drawCharacterSelectionScreen();
             break;
@@ -1099,15 +1774,6 @@ void drawCurrentScreen() {
             drawGameOverScreen();
             break;
     }
-}
-
-uint32_t randomBelow(uint32_t upperExclusive) {
-    uint32_t threshold = (0U - upperExclusive) % upperExclusive;
-    uint32_t value;
-    do {
-        value = esp_random();
-    } while (value < threshold);
-    return value % upperExclusive;
 }
 
 int rollDie(uint8_t sides) {
@@ -1186,19 +1852,14 @@ uint8_t applyDamage(uint8_t currentHp, uint8_t damage) {
     return damage >= currentHp ? 0 : currentHp - damage;
 }
 
-void showCombatMessage(const char *message, bool counterattackPending,
-    bool transitionPending, Screen transitionTarget) {
+void startCombatStep(CombatStep step, const char *message) {
     snprintf(game.combatMessage, sizeof(game.combatMessage), "%s", message);
-    game.combatMessageStartedAt = millis();
-    game.combatMessageActive = true;
-    game.counterattackPending = counterattackPending;
-    game.transitionPending = transitionPending;
-    game.transitionTarget = transitionTarget;
-    drawCombatScreen();
+    game.combatStep = step;
+    game.combatStepStartedAt = millis();
+    if (game.screen == Screen::Combat) {
+        updateCombatScreen();
+    }
 }
-
-void performMonsterCounterattack();
-void dismissCombatMessage();
 
 // Level 1 starts at 0 XP, level 2 at 100 XP, level 3 at 200 XP and so on.
 uint32_t playerLevel() {
@@ -1220,14 +1881,18 @@ bool gainXp(uint32_t xp) {
     return true;
 }
 
+void showMonsterDeath() {
+    char message[MESSAGE_BUFFER_SIZE];
+    snprintf(message, sizeof(message), "%s defeated!", game.monsterName);
+    startCombatStep(CombatStep::MonsterDies, message);
+}
+
 // Gives the player the monster's XP and gold, and one of the items it can drop.
-void defeatMonster() {
+void collectRewards() {
     const Monster &monster = monsters[game.monsterIndex];
     char message[MESSAGE_BUFFER_SIZE];
-    int length = snprintf(message, sizeof(message), "%s defeated!",
-        game.monsterName);
-    length += snprintf(message + length, sizeof(message) - length,
-        "\nYou get %lu XP", static_cast<unsigned long>(monster.xp));
+    int length = snprintf(message, sizeof(message),
+        "You win!\nYou get %lu XP", static_cast<unsigned long>(monster.xp));
     if (game.monsterGold > 0) {
         game.gold += game.monsterGold;
         length += snprintf(message + length, sizeof(message) - length,
@@ -1248,7 +1913,7 @@ void defeatMonster() {
             static_cast<unsigned long>(playerLevel()),
             static_cast<unsigned>(game.playerHp));
     }
-    showCombatMessage(message, false, true, Screen::Explore);
+    startCombatStep(CombatStep::PlayerWins, message);
 }
 
 // Call once before every action that uses the player's turn. Returns true if
@@ -1268,19 +1933,22 @@ bool startPlayerTurn() {
             "Poison hurts %s for %u HP", game.monsterName,
             static_cast<unsigned>(game.monsterPoisonDamage));
         if (game.monsterHp == 0) {
-            defeatMonster();
+            char message[MESSAGE_BUFFER_SIZE];
+            snprintf(message, sizeof(message), "%s\n%s defeated!",
+                game.turnNote, game.monsterName);
+            startCombatStep(CombatStep::MonsterDies, message);
             return true;
         }
     }
     return false;
 }
 
-// Shows what the player did, then lets the monster attack.
+// Shows what the player did. The monster attacks next, unless it is defeated.
 void finishPlayerTurn(const char *action) {
     char message[MESSAGE_BUFFER_SIZE];
     snprintf(message, sizeof(message), "%s%s%s", action,
         game.turnNote[0] != '\0' ? "\n" : "", game.turnNote);
-    showCombatMessage(message, true, false, Screen::Combat);
+    startCombatStep(CombatStep::PlayerTurn, message);
 }
 
 void performPlayerAttack() {
@@ -1291,10 +1959,6 @@ void performPlayerAttack() {
     if (playerAttackHits()) {
         uint8_t damage = std::min(255, rollPlayerDamage() + bonusDamage());
         game.monsterHp = applyDamage(game.monsterHp, damage);
-        if (game.monsterHp == 0) {
-            defeatMonster();
-            return;
-        }
         snprintf(message, sizeof(message), "%s hits %s for %u HP!",
             game.playerName, game.monsterName,
             static_cast<unsigned>(damage));
@@ -1330,10 +1994,6 @@ void castSpell(uint8_t index) {
         }
         game.monsterPoisonDamage = spell.poisonDamage;
         game.monsterPoisonTurns = spell.effectTurns - 1;
-        if (game.monsterHp == 0) {
-            defeatMonster();
-            return;
-        }
     }
     finishPlayerTurn(message);
 }
@@ -1344,7 +2004,7 @@ void performTheft() {
     if (game.monsterGold == 0) {
         snprintf(message, sizeof(message), "%s has no gold to steal",
             game.monsterName);
-        showCombatMessage(message, false, false, Screen::Combat);
+        startCombatStep(CombatStep::Notice, message);
         return;
     }
     if (startPlayerTurn()) {
@@ -1367,6 +2027,13 @@ void performTheft() {
     finishPlayerTurn(message);
 }
 
+void showPlayerDeath() {
+    char message[MESSAGE_BUFFER_SIZE];
+    snprintf(message, sizeof(message), "%s was defeated by %s!",
+        game.playerName, game.monsterName);
+    startCombatStep(CombatStep::PlayerDies, message);
+}
+
 // Poison hurts first, then the monster attacks. Poison does its damage at
 // most once per turn, and a new hit makes it last its full time again.
 void performMonsterCounterattack() {
@@ -1379,56 +2046,71 @@ void performMonsterCounterattack() {
         poisonDamage = game.playerPoisonDamage;
         game.playerHp = applyDamage(game.playerHp, poisonDamage);
     }
-    if (game.playerHp > 0) {
-        if (attackHits(monster.attack, playerArmor())) {
-            uint8_t damage = rollDamage(monster.dieSides,
-                monster.damageBonus);
-            game.playerHp = applyDamage(game.playerHp, damage);
-            length = snprintf(message, sizeof(message),
-                "%s hits %s for %u HP!", game.monsterName, game.playerName,
-                static_cast<unsigned>(damage));
-            if (monster.poisonSpell != NO_ITEM) {
-                const StoreItem &poison = items[monster.poisonSpell];
-                game.playerPoisonDamage = poison.poisonDamage;
-                game.playerPoisonTurns = poison.effectTurns - 1;
-                if (poisonDamage == 0) {
-                    poisonDamage = poison.poisonDamage;
-                    game.playerHp = applyDamage(game.playerHp, poisonDamage);
-                }
-            }
-        } else {
-            length = snprintf(message, sizeof(message), "%s misses!",
-                game.monsterName);
-        }
-    }
     if (game.playerHp == 0) {
-        snprintf(message, sizeof(message), "%s was defeated by %s!",
-            game.playerName, game.monsterName);
-        showCombatMessage(message, false, true, Screen::GameOver);
+        showPlayerDeath();
         return;
+    }
+    if (attackHits(monster.attack, playerArmor())) {
+        uint8_t damage = rollDamage(monster.dieSides,
+            monster.damageBonus);
+        game.playerHp = applyDamage(game.playerHp, damage);
+        length = snprintf(message, sizeof(message),
+            "%s hits %s for %u HP!", game.monsterName, game.playerName,
+            static_cast<unsigned>(damage));
+        if (monster.poisonSpell != NO_ITEM) {
+            const StoreItem &poison = items[monster.poisonSpell];
+            game.playerPoisonDamage = poison.poisonDamage;
+            game.playerPoisonTurns = poison.effectTurns - 1;
+            if (poisonDamage == 0) {
+                poisonDamage = poison.poisonDamage;
+                game.playerHp = applyDamage(game.playerHp, poisonDamage);
+            }
+        }
+    } else {
+        length = snprintf(message, sizeof(message), "%s misses!",
+            game.monsterName);
     }
     if (poisonDamage > 0) {
         snprintf(message + length, sizeof(message) - length,
             "\nPoison hurts %s for %u HP", game.playerName,
             static_cast<unsigned>(poisonDamage));
     }
-    showCombatMessage(message, false, false, Screen::Combat);
+    startCombatStep(CombatStep::MonsterTurn, message);
 }
 
-void dismissCombatMessage() {
-    game.combatMessageActive = false;
-    if (game.counterattackPending) {
-        game.counterattackPending = false;
-        performMonsterCounterattack();
-        return;
+// Goes on after a message was tapped or its animation has finished.
+void nextCombatStep() {
+    switch (game.combatStep) {
+        case CombatStep::PlayerTurn:
+            if (game.monsterHp == 0) {
+                showMonsterDeath();
+            } else {
+                performMonsterCounterattack();
+            }
+            break;
+        case CombatStep::MonsterTurn:
+            if (game.playerHp == 0) {
+                showPlayerDeath();
+            } else {
+                startCombatStep(CombatStep::Choosing, "");
+            }
+            break;
+        case CombatStep::MonsterDies:
+            collectRewards();
+            break;
+        case CombatStep::PlayerWins:
+        case CombatStep::PlayerDies:
+            game.screen = game.combatStep == CombatStep::PlayerWins
+                ? Screen::Explore : Screen::GameOver;
+            game.combatStep = CombatStep::Choosing;
+            drawCurrentScreen();
+            break;
+        case CombatStep::Notice:
+            startCombatStep(CombatStep::Choosing, "");
+            break;
+        case CombatStep::Choosing:
+            break;
     }
-    if (game.transitionPending) {
-        game.screen = game.transitionTarget;
-        game.transitionPending = false;
-        drawCurrentScreen();
-        return;
-    }
-    drawCombatScreen();
 }
 
 // Each level after ALL_MONSTERS_LEVEL takes away the most common monster that
@@ -1492,23 +2174,21 @@ void startEncounter() {
     game.boostTurns = 0;
     game.playerPoisonTurns = 0;
     game.monsterPoisonTurns = 0;
-    game.combatMessageActive = false;
-    game.counterattackPending = false;
-    game.transitionPending = false;
+    game.combatStep = CombatStep::Choosing;
     game.screen = Screen::Combat;
     drawCurrentScreen();
 }
 
 void selectPlayerCharacter(uint8_t slot) {
-    if (slot >= playableCount) {
+    if (slot >= characterCount) {
         return;
     }
-    game.playerIndex = playableIndices[slot];
-    game.playerStartingHp = characterStartingHp(game.playerIndex);
+    game.playerIndex = slot;
+    game.playerStartingHp = characters[slot].startingHp;
     game.playerHp = game.playerStartingHp;
     game.xp = 0;
-    copyCharacterName(game.playerIndex, game.playerName,
-        sizeof(game.playerName));
+    snprintf(game.playerName, sizeof(game.playerName), "%s",
+        characters[slot].name);
     givePlayerStartingItems();
     game.screen = Screen::NameEntry;
     drawCurrentScreen();
@@ -1521,13 +2201,13 @@ void handleCharacterSelectionTouch(int x, int y) {
         openLoadScreen();
         return;
     }
-    if (playableCount == 0 || y < CHARACTER_CELL_TOP ||
+    if (characterCount == 0 || y < CHARACTER_CELL_TOP ||
         y >= CHARACTER_CELL_BOTTOM) {
         return;
     }
     uint8_t slot = static_cast<uint8_t>(
-        x * playableCount / SCREEN_WIDTH);
-    if (slot < playableCount) {
+        x * characterCount / SCREEN_WIDTH);
+    if (slot < characterCount) {
         selectPlayerCharacter(slot);
     }
 }
@@ -2111,6 +2791,7 @@ void drinkPotion(uint8_t index) {
         return;
     }
     game.screen = Screen::Combat;
+    drawCurrentScreen();
     if (POTION_USES_TURN && startPlayerTurn()) {
         return;
     }
@@ -2122,7 +2803,7 @@ void drinkPotion(uint8_t index) {
     if (POTION_USES_TURN) {
         finishPlayerTurn(message);
     } else {
-        showCombatMessage(message, false, false, Screen::Combat);
+        startCombatStep(CombatStep::Notice, message);
     }
 }
 
@@ -2134,6 +2815,7 @@ void handlePickerTouch(int x, int y) {
     }
     if (tapped != NO_ITEM && store.tab == StoreTab::CastSpells) {
         game.screen = Screen::Combat;
+        drawCurrentScreen();
         castSpell(tapped);
         return;
     }
@@ -2220,8 +2902,8 @@ void drawProfileInventory() {
 void drawProfileScreen() {
     tft.fillScreen(SCREEN_BACKGROUND);
     drawCenteredText("PROFILE", 6, 2, ILI9341_WHITE);
-    tft.drawRect(4, 28, 108, 96, ACCENT_CYAN);
-    drawCharacterInArea(game.playerIndex, 8, 32, 100, 88);
+    tft.drawRect(4, 24, 108, 102, ACCENT_CYAN);
+    drawStill(game.playerIndex, Action::Default, 0, {8, 25});
 
     char value[24];
     drawProfileLine(0, "Type", game.playerName, ILI9341_WHITE);
@@ -2378,8 +3060,8 @@ void handleExploreTouch(int x, int y) {
 }
 
 void handleCombatTouch(int x, int y) {
-    if (game.combatMessageActive) {
-        dismissCombatMessage();
+    if (game.combatStep != CombatStep::Choosing) {
+        nextCombatStep();
         return;
     }
 
@@ -2409,9 +3091,7 @@ void handleGameOverTouch(int x, int y) {
     game.playerStartingHp = 0;
     game.monsterHp = 0;
     game.monsterStartingHp = 0;
-    game.combatMessageActive = false;
-    game.counterattackPending = false;
-    game.transitionPending = false;
+    game.combatStep = CombatStep::Choosing;
     game.screen = Screen::CharacterSelection;
     drawCurrentScreen();
 }
@@ -2431,26 +3111,6 @@ void readTouchPosition(int &x, int &y) {
 std::vector<std::string> saveFiles;  // file names, only while loading a game
 size_t firstSaveRow = 0;
 char loadMessage[48];
-
-// Runs an action that uses the SD card. If it fails, the card is mounted again
-// and the action gets one more try, because the card may have been swapped.
-// The card shares its SPI bus with the touchscreen, so touch is off meanwhile.
-template <typename Action>
-bool withSdCard(Action action) {
-    for (uint8_t attempt = 0; attempt < 2; ++attempt) {
-        if (!sdCardMounted) {
-            SD.end();
-            initSdCard();
-        }
-        bool done = sdCardMounted && selectSdBus() && action();
-        selectTouchBus();
-        if (done) {
-            return true;
-        }
-        sdCardMounted = false;
-    }
-    return false;
-}
 
 // The name becomes a file name, so it cannot use characters FAT forbids.
 bool isValidName(const char *name) {
@@ -2538,6 +3198,7 @@ void saveGame() {
     std::string text = buildSaveText();
     std::string path = std::string(SAVE_DIRECTORY) + "/" +
         game.characterName + SAVE_EXTENSION;
+    stopAnimation();
     bool saved = withSdCard([&]() { return writeSaveFile(text, path); });
     Serial.printf("Save %s: %s\n", path.c_str(), saved ? "ok" : "failed");
 
@@ -2547,6 +3208,7 @@ void saveGame() {
         : "Not saved. Check the SD card", game.characterName, SAVE_EXTENSION);
     tft.fillRect(0, 0, SCREEN_WIDTH, 26, SCREEN_BACKGROUND);
     drawCenteredText(message, 10, 1, saved ? ILI9341_YELLOW : ILI9341_RED);
+    playAnimation(game.playerIndex, Action::Default, EXPLORE_IMAGE, true);
 }
 
 // Reads the text of a save file, changing it in the process. Returns false if
@@ -2577,7 +3239,7 @@ bool parseSaveText(char *text, GameState &loaded) {
             snprintf(loaded.characterName, sizeof(loaded.characterName),
                 "%s", value);
         } else if (strcasecmp(key, "type") == 0) {
-            loaded.playerIndex = findArt(value, true);
+            loaded.playerIndex = findCharacter(value);
         } else if (strcasecmp(key, "hp") == 0) {
             loaded.playerHp = std::min<uint32_t>(255, parseNumber(value));
         } else if (strcasecmp(key, "maxhp") == 0) {
@@ -2609,8 +3271,8 @@ bool parseSaveText(char *text, GameState &loaded) {
         loaded.playerHp > loaded.playerStartingHp) {
         return false;
     }
-    copyCharacterName(loaded.playerIndex, loaded.playerName,
-        sizeof(loaded.playerName));
+    snprintf(loaded.playerName, sizeof(loaded.playerName), "%s",
+        characters[loaded.playerIndex].name);
     if (loaded.weapon != NO_ITEM && (loaded.owned[loaded.weapon] == 0 ||
             items[loaded.weapon].dieSides == 0)) {
         loaded.weapon = NO_ITEM;
@@ -2761,6 +3423,51 @@ void handleLoadTouch(int x, int y) {
 }
 
 // ---------------------------------------------------------------------------
+// List of image problems, shown at startup if there are any
+// ---------------------------------------------------------------------------
+
+const Button PROBLEMS_OK = {4, 207, 98, 30};
+const Button PROBLEMS_MORE = {218, 207, 98, 30};
+size_t firstProblem = 0;
+
+void drawImageProblemsScreen() {
+    tft.fillScreen(SCREEN_BACKGROUND);
+    drawCenteredText("CHECK IMAGES", 4, 2, ILI9341_YELLOW);
+    tft.setTextSize(1);
+    tft.setTextColor(ILI9341_WHITE);
+    for (size_t row = 0; row < PROBLEM_ROWS &&
+        firstProblem + row < imageProblems.size(); ++row) {
+        tft.setCursor(8, 26 + row * 12);
+        tft.printf("%.51s", imageProblems[firstProblem + row].c_str());
+    }
+    drawButton(PROBLEMS_OK, "OK", PLAYER_GREEN, ILI9341_BLACK);
+    if (imageProblems.size() > PROBLEM_ROWS) {
+        char text[32];
+        snprintf(text, sizeof(text), "Page %u of %u",
+            static_cast<unsigned>(firstProblem / PROBLEM_ROWS + 1),
+            static_cast<unsigned>(
+                (imageProblems.size() - 1) / PROBLEM_ROWS + 1));
+        drawTextCenteredInCell(text, 102, 116, 218, 1, ILI9341_WHITE);
+        drawButton(PROBLEMS_MORE, "MORE", PLAYER_GREEN, ILI9341_BLACK);
+    }
+}
+
+void handleImageProblemsTouch(int x, int y) {
+    if (pointInButton(x, y, PROBLEMS_OK)) {
+        std::vector<std::string>().swap(imageProblems);  // frees the memory
+        game.screen = Screen::CharacterSelection;
+        drawCurrentScreen();
+    } else if (pointInButton(x, y, PROBLEMS_MORE) &&
+        imageProblems.size() > PROBLEM_ROWS) {
+        firstProblem += PROBLEM_ROWS;
+        if (firstProblem >= imageProblems.size()) {
+            firstProblem = 0;
+        }
+        drawCurrentScreen();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Character name screen, with the keyboard used by wifi-login
 // ---------------------------------------------------------------------------
 
@@ -2868,6 +3575,9 @@ void handleTouch() {
     int y = 0;
     readTouchPosition(x, y);
     switch (game.screen) {
+        case Screen::ImageProblems:
+            handleImageProblemsTouch(x, y);
+            break;
         case Screen::CharacterSelection:
             handleCharacterSelectionTouch(x, y);
             break;
@@ -2900,11 +3610,18 @@ void handleTouch() {
     }
 }
 
-void updateCombatMessage() {
-    if (game.screen == Screen::Combat && game.combatMessageActive &&
-        millis() - game.combatMessageStartedAt >=
-            COMBAT_MESSAGE_DURATION_MS) {
-        dismissCombatMessage();
+// Turns go on when their animation has finished. The other messages are for
+// reading, so they stay until a tap or COMBAT_MESSAGE_DURATION_MS.
+void updateCombat() {
+    if (game.screen != Screen::Combat ||
+        game.combatStep == CombatStep::Choosing) {
+        return;
+    }
+    bool forReading = game.combatStep == CombatStep::Notice ||
+        game.combatStep == CombatStep::PlayerWins;
+    if (forReading ? millis() - game.combatStepStartedAt >=
+            COMBAT_MESSAGE_DURATION_MS : playback.finished) {
+        nextCombatStep();
     }
 }
 
@@ -2917,18 +3634,27 @@ void setup() {
         cydReturnToMenu();
         return;
     }
-    game.screen = Screen::CharacterSelection;
     game.playerIndex = NO_CHARACTER;
     game.monsterIndex = NO_CHARACTER;
-    collectCharacterIndices();
     loadItems();
     loadSpells();
+    loadCharacters();
     loadMonsters();
+
+    gifDecoder.begin(LITTLE_ENDIAN_PIXELS);
+    imageCanvas = static_cast<uint16_t *>(
+        malloc(IMAGE_SIZE * IMAGE_SIZE * sizeof(uint16_t)));
+    tft.fillScreen(SCREEN_BACKGROUND);
+    drawCenteredText("Checking images...", 112, 1, ILI9341_WHITE);
+    findImages();
+    game.screen = imageProblems.empty()
+        ? Screen::CharacterSelection : Screen::ImageProblems;
     drawCurrentScreen();
 }
 
 void loop() {
-    updateCombatMessage();
+    updateAnimation();
+    updateCombat();
     if (game.screen == Screen::NameEntry) {
         updateNameScreen();
     } else {
