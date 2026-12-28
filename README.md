@@ -61,7 +61,9 @@ place on the SD card. Every file in the folder is published, so keep drafts
 elsewhere. Without `--upload` the files are already in `DEPLOY` and only need to be
 copied to the SD card with the rest.
 
-The website accepts 32 files per release, including the firmware and icon.
+The website accepts 100 files per release, including the firmware and icon. Files it
+already has from an earlier release are not sent again; only the firmware always is.
+Files are compared by content, so changed files are sent even if the name is the same.
 
 ## Publish a release
 

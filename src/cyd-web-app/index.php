@@ -10,8 +10,10 @@ declare(strict_types=1);
  *   GET  /index.php?action=catalog   Catalog JSON
  *   GET  /index.php?action=app&id=paperdoll
  *   GET  /index.php?action=app&id=paperdoll&limit=1   Newest release only
+ *   GET  /index.php?action=app&id=paperdoll&limit=1&compact=1   Only what App Update needs
  *   GET  /index.php?action=manifest&release_id=123
  *   GET  /index.php?action=download&artifact_id=456
+ *   POST /index.php?action=stored    Which files are already stored, and the upload limits
  *   POST /index.php?action=upload    Multipart upload API
  *
  * Upload multipart fields:
@@ -20,8 +22,13 @@ declare(strict_types=1);
  *   artifact_icon        Icon file
  *   artifact_<key>       One upload field for each manifest artifacts key
  *
+ * Every artifact except the firmware can be left out if the server already has a file
+ * with the same SHA256 and size. It is then copied from the earlier release.
+ *
  * The firmware signature is Base64 Ed25519 over the RAW 32-byte SHA256 digest.
  */
+
+const MAX_ARTIFACTS = 100; // per release, including the firmware and icon
 
 $configFile = getenv('CYD_CONFIG_FILE') ?: (__DIR__ . '/config.php');
 if (!is_file($configFile)) {
@@ -38,11 +45,14 @@ function db(array $config): PDO {
     ]);
 }
 
-function jsonResponse(array $data, int $status = 200): never {
+function jsonResponse(array $data, int $status = 200, bool $compact = false): never {
+    $json = (string)json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE |
+        ($compact ? 0 : JSON_PRETTY_PRINT));
     http_response_code($status);
     header('Content-Type: application/json; charset=utf-8');
+    header('Content-Length: ' . strlen($json));
     header('Cache-Control: no-store');
-    echo json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
+    echo $json;
     exit;
 }
 
@@ -117,6 +127,53 @@ function validateSha256(mixed $value): bool {
     return is_string($value) && (bool)preg_match('/^[a-fA-F0-9]{64}$/', $value);
 }
 
+// Bytes in a php.ini size such as "40M". 0 means no limit.
+function iniBytes(string $name): int {
+    $value = trim((string)ini_get($name));
+    $factor = match (strtoupper(substr($value, -1))) {
+        'K' => 1024,
+        'M' => 1024 ** 2,
+        'G' => 1024 ** 3,
+        default => 1,
+    };
+    return max(0, (int)$value * $factor);
+}
+
+// Returns the ID of a stored file that is not firmware, or null.
+function findStoredArtifact(PDO $pdo, string $sha256, ?int $size = null): ?int {
+    $stmt = $pdo->prepare(
+        "SELECT id FROM cyd_artifacts
+         WHERE sha256 = ? AND artifact_key <> 'firmware'" .
+        ($size === null ? '' : ' AND byte_size = ' . $size) . ' LIMIT 1'
+    );
+    $stmt->execute([strtolower($sha256)]);
+    $id = $stmt->fetchColumn();
+    return $id === false ? null : (int)$id;
+}
+
+// Tells cyd-package.py which files it does not have to upload again.
+function storedArtifacts(PDO $pdo): never {
+    $hashes = json_decode((string)($_POST['sha256'] ?? ''), true);
+    if (!is_array($hashes) || count($hashes) > MAX_ARTIFACTS) {
+        fail('Expected a JSON list of SHA256 values.');
+    }
+    $stored = [];
+    foreach ($hashes as $hash) {
+        if (!validateSha256($hash)) fail('Invalid SHA256.');
+        if (findStoredArtifact($pdo, $hash) !== null) $stored[] = strtolower($hash);
+    }
+    jsonResponse([
+        'ok' => true,
+        'stored' => $stored,
+        'limits' => [
+            'max_artifacts' => MAX_ARTIFACTS,
+            'max_file_uploads' => (int)ini_get('max_file_uploads'),
+            'upload_max_filesize' => iniBytes('upload_max_filesize'),
+            'post_max_size' => iniBytes('post_max_size'),
+        ],
+    ]);
+}
+
 function uploadPackage(PDO $pdo, array $config): never {
     if (!extension_loaded('sodium')) {
         fail('PHP Sodium extension is required.', 500);
@@ -182,7 +239,7 @@ function uploadPackage(PDO $pdo, array $config): never {
     }
 
     $artifactDefs = $manifest['artifacts'];
-    if (count($artifactDefs) < 1 || count($artifactDefs) > 32) fail('Invalid artifact count.');
+    if (count($artifactDefs) < 1 || count($artifactDefs) > MAX_ARTIFACTS) fail('Invalid artifact count.');
 
     $maxBytes = (int)($config['max_artifact_bytes'] ?? 33554432);
     $prepared = [];
@@ -207,7 +264,16 @@ function uploadPackage(PDO $pdo, array $config): never {
 
         $field = 'artifact_' . $key;
         if (!isset($_FILES[$field]) || !is_array($_FILES[$field])) {
-            fail("Missing upload field '$field'.");
+            if ($key === 'firmware') fail("Missing upload field '$field'.");
+            $storedId = findStoredArtifact($pdo, $definition['sha256'], $definition['size']);
+            if ($storedId === null) {
+                fail("Missing upload field '$field', and the server does not have this file.");
+            }
+            $prepared[$key] = [
+                'original_name' => basename($definition['file']),
+                'stored_id' => $storedId,
+            ];
+            continue;
         }
         $file = $_FILES[$field];
         if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
@@ -303,7 +369,27 @@ function uploadPackage(PDO $pdo, array $config): never {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
         );
 
+        $copy = $pdo->prepare(
+            'INSERT INTO cyd_artifacts
+             (release_id, artifact_key, original_name, mime_type, byte_size, sha256, signature, content)
+             SELECT ?, ?, ?, mime_type, byte_size, sha256, NULL, content
+             FROM cyd_artifacts WHERE id = ?'
+        );
+
+        $reused = 0;
         foreach ($prepared as $key => $artifact) {
+            if (isset($artifact['stored_id'])) {
+                $copy->bindValue(1, $releaseId, PDO::PARAM_INT);
+                $copy->bindValue(2, $key);
+                $copy->bindValue(3, $artifact['original_name']);
+                $copy->bindValue(4, $artifact['stored_id'], PDO::PARAM_INT);
+                $copy->execute();
+                if ($copy->rowCount() !== 1) {
+                    throw new PDOException("Stored file for '$key' has disappeared.");
+                }
+                $reused++;
+                continue;
+            }
             $stmt->bindValue(1, $releaseId, PDO::PARAM_INT);
             $stmt->bindValue(2, $key);
             $stmt->bindValue(3, $artifact['original_name']);
@@ -328,6 +414,7 @@ function uploadPackage(PDO $pdo, array $config): never {
     jsonResponse([
         'ok' => true,
         'message' => 'Release accepted and stored.',
+        'reused_artifacts' => $reused,
         'app_id' => $manifest['id'],
         'version' => $manifest['version'],
         'release_id' => $releaseId,
@@ -394,6 +481,11 @@ if ($action === 'upload') {
     uploadPackage($pdo, $config);
 }
 
+if ($action === 'stored') {
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('POST required.', 405);
+    storedArtifacts($pdo);
+}
+
 if ($action === 'catalog') {
     jsonResponse(['ok' => true, 'applications' => catalogData($pdo)]);
 }
@@ -408,6 +500,21 @@ if ($action === 'app') {
     }
     $data = appData($pdo, $key, $limit);
     if (!$data) fail('Application not found.', 404);
+    if (isset($_GET['compact'])) {
+        // App Update has little memory. The rest is in the manifest as well.
+        foreach ($data['releases'] as &$release) {
+            $release = [
+                'version' => $release['version'],
+                'manifest_json' => $release['manifest_json'],
+                'artifacts' => array_map(fn(array $artifact): array => [
+                    'id' => $artifact['id'],
+                    'artifact_key' => $artifact['artifact_key'],
+                ], $release['artifacts']),
+            ];
+        }
+        unset($release);
+        jsonResponse(['ok' => true, 'releases' => $data['releases']], 200, true);
+    }
     jsonResponse(['ok' => true] + $data);
 }
 

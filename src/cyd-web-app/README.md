@@ -44,8 +44,14 @@ For example:
 ```ini
 upload_max_filesize = 32M
 post_max_size = 40M
-max_file_uploads = 40
+max_file_uploads = 100
 ```
+
+PHP drops files over `max_file_uploads` without an error, so it must be at least the
+number of files in your largest first upload. On shared hosting these settings usually go
+in a `.user.ini` file next to `index.php` and can take a few minutes to become active.
+`cyd-package.py` checks them before it uploads. A release can have at most 100 files,
+set by `MAX_ARTIFACTS` in `index.php`.
 
 The PHP config's `max_artifact_bytes` is a per-artifact limit. The web server may impose
 an additional request-body limit.
@@ -57,9 +63,11 @@ an additional request-body limit.
 - `GET index.php?action=catalog` — catalog JSON
 - `GET index.php?action=app&id=paperdoll` — application/release JSON
 - `GET index.php?action=app&id=paperdoll&limit=1` — the same with only the newest release,
-  used by App Update because it can only hold a small response
+  small enough for App Update when `&compact=1` is added
 - `GET index.php?action=manifest&release_id=1` — original stored manifest
 - `GET index.php?action=download&artifact_id=1` — artifact download
+- `POST index.php?action=stored` — takes a JSON list of SHA256 values in the form field
+  `sha256` and returns the ones already stored, with the PHP upload limits
 - `POST index.php?action=upload` — signature-authenticated multipart upload
 
 ## 5. Upload request format
@@ -76,13 +84,16 @@ Multipart fields:
 - `artifact_icon`: icon file (if declared in manifest)
 - `artifact_<key>`: one file for every other artifact key declared in manifest
 
+Any artifact except the firmware can be left out if the server already has a file with the
+same SHA256 and size. The server then copies it from the earlier release.
+
 The manifest must include a Base64 Ed25519 `release_signature`. To produce the bytes it
 authenticates, remove only the top-level `release_signature` field, recursively sort
 object keys, encode compact UTF-8 JSON without escaping Unicode or `/`, then prefix the
 bytes with `CYD-RELEASE-V1` followed by a NUL byte. The Ed25519 signature is over the
 raw 32-byte SHA256 digest of that prefixed payload.
 
-The manifest's `artifacts` object must contain an entry for every uploaded artifact.
+The manifest's `artifacts` object must contain an entry for every artifact, uploaded or not.
 Each entry requires `file`, `size`, and `sha256`. The firmware entry additionally requires
 `signature`, which is Base64 Ed25519 over the raw 32-byte SHA256 digest of the firmware.
 

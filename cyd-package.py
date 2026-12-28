@@ -6,6 +6,7 @@ import base64
 from datetime import datetime, timezone
 import fnmatch
 import hashlib
+import io
 import json
 import mimetypes
 import os
@@ -37,8 +38,10 @@ WEBSITE_BASE_URL = "https://kangry.com/cyd-apps"
 HTTP_TIMEOUT_SECONDS = 30
 UPLOAD_TIMEOUT_SECONDS = 300
 # Limits of the website (index.php), counting the firmware and icon as artifacts.
-MAX_ARTIFACTS = 32
+MAX_ARTIFACTS = 100
 MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
+# Limit of websites with an index.php that cannot tell which files it has.
+OLD_WEBSITE_MAX_ARTIFACTS = 32
 # Older versions of App Update hide releases with more artifacts than this.
 UPDATER_MAX_ARTIFACTS = 16
 MAX_ASSET_PATH_LENGTH = 128
@@ -613,14 +616,14 @@ def select_firmware(environment, settings, global_options, build_output, project
     return firmware
 
 
-def convert_icon(source_path, destination_path):
+def convert_icon(source_path, destination):
     with Image.open(source_path) as source:
         image = source.convert("RGBA")
     image.thumbnail((64, 64), Image.Resampling.LANCZOS)
 
     canvas = Image.new("RGBA", (64, 64), (0, 0, 0, 255))
     canvas.alpha_composite(image, ((64 - image.width) // 2, (64 - image.height) // 2))
-    canvas.convert("RGB").save(destination_path, format="BMP")
+    canvas.convert("RGB").save(destination, format="BMP")
 
 
 def sha256_file(path):
@@ -851,20 +854,28 @@ def build_multipart_body(manifest_text, artifacts, boundary):
     return bytes(body)
 
 
-def upload_package(manifest, firmware_path, icon_path, assets):
+def upload_package(manifest, firmware_path, icon_path, assets, stored, limits):
     url = f"{WEBSITE_BASE_URL}/index.php?action=upload"
     boundary = "----CYDPackage" + uuid.uuid4().hex
     manifest_text = json.dumps(manifest, indent=4, ensure_ascii=False)
-    body = build_multipart_body(
-        manifest_text,
-        {
-            "firmware": firmware_path,
-            "icon": icon_path,
-            **{key: path for key, (path, _) in assets.items()},
-        },
-        boundary,
+    files = {
+        "firmware": firmware_path,
+        "icon": icon_path,
+        **{key: path for key, (path, _) in assets.items()},
+    }
+    # The firmware is always sent, other files only if the website needs them.
+    new_files = {
+        key: path
+        for key, path in files.items()
+        if key == "firmware" or manifest["artifacts"][key]["sha256"] not in stored
+    }
+    body = build_multipart_body(manifest_text, new_files, boundary)
+    check_upload_limits(
+        limits, [path.stat().st_size for path in new_files.values()], len(body)
     )
-    print(f"Sending {len(body):,} bytes...")
+    print(
+        f"Sending {len(new_files)} of {len(files)} files, {len(body):,} bytes..."
+    )
     request = urllib.request.Request(
         url,
         data=body,
@@ -908,6 +919,95 @@ def upload_package(manifest, firmware_path, icon_path, assets):
             raise PackageError(f"Upload rejected: duplicate version conflict. {message}")
         raise PackageError(f"Upload failed: {message}")
     return payload
+
+
+def fetch_stored_files(hashes):
+    """Ask the website which files it has. Returns (set of SHA256, limits).
+
+    Returns (None, None) if its index.php is too old to answer.
+    """
+    request = urllib.request.Request(
+        f"{WEBSITE_BASE_URL}/index.php?action=stored",
+        data=urllib.parse.urlencode({"sha256": json.dumps(sorted(hashes))}).encode(),
+        headers={"Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+            body = response.read()
+    except urllib.error.HTTPError as error:
+        raise PackageError(f"Could not check stored files (HTTP {error.code}).")
+    except OSError as error:
+        raise PackageError(f"Website unavailable: {error}")
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return None, None  # an older index.php answers with its catalog page
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("stored"), list)
+        or not isinstance(payload.get("limits"), dict)
+    ):
+        raise PackageError("The website returned an unexpected list of stored files.")
+    return set(payload["stored"]) & set(hashes), payload["limits"]
+
+
+def check_upload_limits(limits, sizes, total):
+    """Stop before PHP would silently drop files that are over its limits."""
+    if limits is None:
+        return
+    problems = []
+    if len(sizes) > limits.get("max_file_uploads", len(sizes)):
+        problems.append(
+            f"max_file_uploads is {limits['max_file_uploads']}, "
+            f"but {len(sizes)} files must be sent"
+        )
+    for name, needed in (
+        ("upload_max_filesize", max(sizes)),
+        ("post_max_size", total),
+    ):
+        if 0 < limits.get(name, 0) < needed:
+            problems.append(
+                f"{name} is {limits[name]:,} bytes, but {needed:,} are needed"
+            )
+    if problems:
+        raise PackageError(
+            "The website's PHP settings are too low: " + "; ".join(problems)
+            + ". See src/cyd-web-app/README.md, PHP upload limits."
+        )
+
+
+def find_stored_files(assets, icon_source):
+    """Return the SHA256 of files the website already has, and its limits."""
+    icon = io.BytesIO()
+    convert_icon(icon_source, icon)
+    icon_hash = hashlib.sha256(icon.getvalue()).hexdigest()
+    sizes = {icon_hash: len(icon.getvalue())}
+    asset_hashes = [sha256_file(path) for path, _ in assets.values()]
+    for digest, (path, _) in zip(asset_hashes, assets.values()):
+        sizes[digest] = path.stat().st_size
+
+    stored, limits = fetch_stored_files(sizes)
+    if stored is None:
+        if len(assets) + 2 > OLD_WEBSITE_MAX_ARTIFACTS:
+            raise PackageError(
+                f"The website's index.php is too old for {len(assets) + 2} files. "
+                "Upload src/cyd-web-app/index.php to the website first."
+            )
+        print("The website cannot reuse files yet. Sending everything.")
+        return set(), None
+    if len(assets) + 2 > limits.get("max_artifacts", MAX_ARTIFACTS):
+        raise PackageError(
+            f"The website accepts {limits['max_artifacts']} files per release."
+        )
+    print(f"Files already on the website: {sum(h in stored for h in asset_hashes)}"
+          f" of {len(assets)}" if assets else "No extra files to check.")
+    # The firmware is always sent. It is not built yet, so count it as 1 byte.
+    new_sizes = [
+        sizes[digest] for digest in [icon_hash, *asset_hashes] if digest not in stored
+    ]
+    check_upload_limits(limits, new_sizes + [1], sum(new_sizes))
+    return stored, limits
 
 
 def verify_package(manifest_path, firmware_path, icon_path, image_size, checksum):
@@ -1015,6 +1115,9 @@ def main():
             else:
                 latest_version = None
                 print("No published versions found.")
+
+            # Also before the source version is changed.
+            stored_files, upload_limits = find_stored_files(assets, icon_source)
 
             source_version = metadata["CYD_APP_VERSION"]
             selected_version = select_upload_version(
@@ -1168,6 +1271,8 @@ def main():
                     firmware_destination,
                     icon_destination,
                     assets,
+                    stored_files,
+                    upload_limits,
                 )
 
             print("Upload successful.")

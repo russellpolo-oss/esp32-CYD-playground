@@ -21,10 +21,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <utility>
 #include <vector>
 
 #define CYD_APP_NAME "App Update"
-#define CYD_APP_VERSION "1.0.2"
+#define CYD_APP_VERSION "1.0.3"
 #define CYD_APP_ICON "art/unknown.jpg"
 #define CYD_APP_ID "app_update"
 
@@ -47,7 +48,7 @@ const uint32_t CLOCK_SYNC_TIMEOUT_MS = 15000;
 const size_t MAX_JSON_BYTES = 48 * 1024;
 const uint32_t MAX_ARTIFACT_BYTES = 32UL * 1024UL * 1024UL;
 const size_t MAX_APPS = 64;
-const size_t MAX_ARTIFACTS = 32; // same as the website
+const size_t MAX_ARTIFACTS = 100; // same as the website
 const size_t ROW_COUNT = 3;
 const int FILTER_TOP = 31;
 const int FILTER_HEIGHT = 24;
@@ -73,6 +74,8 @@ struct ArtifactDownload {
     uint32_t artifactId;
 };
 
+// The list of apps keeps only the basic details, because the files of all apps
+// together do not fit in memory. installRelease() loads them again.
 struct AppRelease {
     String id;
     String name;
@@ -640,7 +643,7 @@ bool hashReleaseManifest(
         return false;
     }
     String canonical;
-    if (!canonical.reserve(4096) ||
+    if (!canonical.reserve(measureJson(manifest) + 1) ||
         !appendCanonicalJson(manifest, canonical, true)) {
         return false;
     }
@@ -1128,12 +1131,12 @@ bool loadReleaseDetails(
     JsonDocument response;
     if (!fetchJson(
             String("https://kangry.com/cyd-apps/index.php?action=app&id=") +
-                appId + "&limit=1", // all releases together can be too large
+                appId + "&limit=1&compact=1", // the full response can be too large
             response)) {
         return false;
     }
 
-    JsonArrayConst releases = response["releases"].as<JsonArrayConst>();
+    JsonArray releases = response["releases"].as<JsonArray>();
     if (releases.isNull()) {
         Serial.printf(
             "[APP UPDATE] EXCLUDED app %s: app response has no releases array\n",
@@ -1147,7 +1150,7 @@ bool loadReleaseDetails(
     );
 
     bool foundValidRelease = false;
-    for (JsonVariantConst release : releases) {
+    for (JsonVariant release : releases) {
         String releaseVersion;
         String manifestJson;
         if (!getString(release["version"], releaseVersion) ||
@@ -1159,6 +1162,8 @@ bool loadReleaseDetails(
             );
             continue;
         }
+
+        release.remove("manifest_json"); // frees the memory of the first copy
 
         JsonDocument manifest;
         const DeserializationError error = deserializeJson(manifest, manifestJson);
@@ -1184,11 +1189,11 @@ bool loadReleaseDetails(
             );
             continue;
         }
-        candidate.manifestJson = manifestJson;
+        candidate.manifestJson = std::move(manifestJson);
 
         if (!foundValidRelease ||
             compareVersions(candidate.version, latest.version) > 0) {
-            latest = candidate;
+            latest = std::move(candidate);
             foundValidRelease = true;
             Serial.printf(
                 "[APP UPDATE] Selected latest valid release %s v%s\n",
@@ -1265,6 +1270,8 @@ bool loadAvailableApps() {
                 break;
             }
         }
+        release.manifestJson = String();
+        std::vector<ArtifactDownload>().swap(release.artifacts);
         availableApps.push_back(release);
         Serial.printf("[APP UPDATE] Listed release: %s v%s\n",
             release.id.c_str(), release.version.c_str());
@@ -1669,12 +1676,13 @@ bool replaceSdFile(const String& tempPath, const String& destinationPath) {
     return true;
 }
 
-bool installRelease(AppRelease& app) {
-    JsonDocument manifest;
-    const DeserializationError error =
-        deserializeJson(manifest, app.manifestJson);
-    if (error || !verifyReleaseManifest(manifest.as<JsonVariantConst>())) {
-        showError("Invalid release", "Signature verification failed.");
+bool installRelease(AppRelease& listedApp) {
+    showMessage("Loading file list...", listedApp.name);
+    AppRelease app = {};
+    // This also verifies the release signature
+    if (!loadReleaseDetails(listedApp.id, listedApp.name, app)) {
+        showError("Release unavailable",
+            "Could not load or verify the release.");
         return false;
     }
 
@@ -1695,7 +1703,7 @@ bool installRelease(AppRelease& app) {
     const String manifestTemp = temporaryPath(manifestRelativePath);
     removeTemporaryFiles(app, manifestTemp);
 
-    std::vector<ArtifactDownload> changedArtifacts;
+    std::vector<const ArtifactDownload*> changedArtifacts;
     for (size_t i = 0; i < app.artifacts.size(); ++i) {
         char title[48];
         snprintf(
@@ -1705,7 +1713,7 @@ bool installRelease(AppRelease& app) {
         );
         showMessage(title, app.artifacts[i].relativePath);
         if (!isArtifactInstalled(app.artifacts[i])) {
-            changedArtifacts.push_back(app.artifacts[i]);
+            changedArtifacts.push_back(&app.artifacts[i]);
         }
     }
     Serial.printf(
@@ -1721,9 +1729,9 @@ bool installRelease(AppRelease& app) {
             static_cast<unsigned>(i + 1),
             static_cast<unsigned>(changedArtifacts.size())
         );
-        showMessage(title, changedArtifacts[i].relativePath);
+        showMessage(title, changedArtifacts[i]->relativePath);
         String failure;
-        if (!downloadArtifact(changedArtifacts[i], failure)) {
+        if (!downloadArtifact(*changedArtifacts[i], failure)) {
             removeTemporaryFiles(app, manifestTemp);
             showError("Download failed", failure);
             return false;
@@ -1737,10 +1745,10 @@ bool installRelease(AppRelease& app) {
         return false;
     }
 
-    for (const ArtifactDownload& artifact : changedArtifacts) {
+    for (const ArtifactDownload* artifact : changedArtifacts) {
         if (!replaceSdFile(
-                temporaryPath(artifact.relativePath),
-                absolutePath(artifact.relativePath))) {
+                temporaryPath(artifact->relativePath),
+                absolutePath(artifact->relativePath))) {
             removeTemporaryFiles(app, manifestTemp);
             showError("SD card error", "Could not replace an application file.");
             return false;
@@ -1763,8 +1771,9 @@ bool installRelease(AppRelease& app) {
         InstalledApp installed = {app.id, app.version};
         installedApps.push_back(installed);
     }
-    app.installed = true;
-    app.installedVersion = app.version;
+    listedApp.version = app.version;
+    listedApp.installed = true;
+    listedApp.installedVersion = app.version;
     statusMessage = app.name + " installed successfully.";
     Serial.printf("Installed %s v%s to SD card\n",
         app.id.c_str(), app.version.c_str());
