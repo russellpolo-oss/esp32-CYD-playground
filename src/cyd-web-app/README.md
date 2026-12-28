@@ -112,6 +112,34 @@ Every artifact's size and SHA256 are independently checked. The release manifest
 firmware signatures are verified against the configured public key. Only after all checks
 pass is the release stored in a single database transaction.
 
+## 6. Older App Update versions
+
+A device must always be able to install a newer App Update, whatever version it has.
+App Update 1.0.0 to 1.0.2 load the details of every application at startup and crash if
+these do not fit in memory. The website therefore recognises the version that asks:
+
+| App Update | Request | Gets |
+| --- | --- | --- |
+| 1.0.0 to 1.0.2 | no `compact` (counts as `api` 0) | only App Update |
+| 1.0.3 | `compact=1` (counts as `api` 1) | all applications |
+| 1.0.4 and later | `compact=1&api=2` | all applications |
+
+Devices are recognised by their user agent, `ESP32HTTPClient`. Browsers and
+`cyd-package.py` get the full data.
+
+Rules for later changes:
+- If a change can break App Update versions in use, raise `UPDATER_API` in
+  `src/app-update.cpp` and set `MIN_UPDATER_API` in `index.php` to the same number.
+  Older versions then list only App Update until it is updated.
+- Never change the `catalog` and `download` responses, or the release format of App
+  Update itself, in a way that older versions cannot read. Do not add files to App Update.
+- Do not change the signing key. Older versions accept only the current one.
+- Upload `index.php` before publishing. `cyd-package.py` refuses to publish if the website
+  could crash an older App Update.
+
+From 1.0.4, App Update also skips an application that does not fit in memory, and lists
+only itself after a crash.
+
 ## Important security notes
 
 - Use HTTPS for uploads and public downloads.

@@ -30,6 +30,14 @@ declare(strict_types=1);
 
 const MAX_ARTIFACTS = 100; // per release, including the firmware and icon
 
+/*
+ * App Update on devices in use must always be able to install a newer App Update.
+ * Versions that ask with a lower "api" number than this are offered only App Update,
+ * in the small format that every version understands. See README.md, section 6.
+ */
+const MIN_UPDATER_API = 1;
+const UPDATER_APP_KEY = 'app_update';
+
 $configFile = getenv('CYD_CONFIG_FILE') ?: (__DIR__ . '/config.php');
 if (!is_file($configFile)) {
     http_response_code(500);
@@ -439,6 +447,16 @@ function catalogData(PDO $pdo): array {
     return $pdo->query($sql)->fetchAll();
 }
 
+// Which format App Update on a device expects, or null if a browser or program asks.
+// 0: versions 1.0.0 to 1.0.2, 1: version 1.0.3, later versions send their number.
+function updaterApi(): ?int {
+    if (!str_starts_with((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 'ESP32HTTPClient')) {
+        return null;
+    }
+    if (isset($_GET['api'])) return max(0, (int)$_GET['api']);
+    return isset($_GET['compact']) ? 1 : 0;
+}
+
 // $limit: number of releases to return, newest first. Null returns all of them.
 function appData(PDO $pdo, string $appKey, ?int $limit = null): ?array {
     $stmt = $pdo->prepare('SELECT * FROM cyd_apps WHERE app_key = ?');
@@ -498,6 +516,12 @@ if ($action === 'app') {
         $limit = filter_input(INPUT_GET, 'limit', FILTER_VALIDATE_INT);
         if (!$limit || $limit < 1) fail('Invalid limit.');
     }
+    $api = updaterApi();
+    if ($api !== null && $api < MIN_UPDATER_API) {
+        // These versions load the files of all apps at once and can run out of memory.
+        if ($key !== UPDATER_APP_KEY) jsonResponse(['ok' => true, 'releases' => []], 200, true);
+        $limit = 1;
+    }
     $data = appData($pdo, $key, $limit);
     if (!$data) fail('Application not found.', 404);
     if (isset($_GET['compact'])) {
@@ -515,7 +539,7 @@ if ($action === 'app') {
         unset($release);
         jsonResponse(['ok' => true, 'releases' => $data['releases']], 200, true);
     }
-    jsonResponse(['ok' => true] + $data);
+    jsonResponse(['ok' => true] + $data, 200, $api !== null);
 }
 
 if ($action === 'manifest') {

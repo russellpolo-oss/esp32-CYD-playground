@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <ctype.h>
+#include <esp_system.h>
+#include <new>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,7 +27,7 @@
 #include <vector>
 
 #define CYD_APP_NAME "App Update"
-#define CYD_APP_VERSION "1.0.3"
+#define CYD_APP_VERSION "1.0.4"
 #define CYD_APP_ICON "art/unknown.jpg"
 #define CYD_APP_ID "app_update"
 
@@ -48,6 +50,9 @@ const uint32_t CLOCK_SYNC_TIMEOUT_MS = 15000;
 const size_t MAX_JSON_BYTES = 48 * 1024;
 const uint32_t MAX_ARTIFACT_BYTES = 32UL * 1024UL * 1024UL;
 const size_t MAX_APPS = 64;
+// Tells the website what this version can handle. Raise it when a change here or on
+// the website is not compatible, see src/cyd-web-app/README.md, section 6.
+const int UPDATER_API = 2;
 const size_t MAX_ARTIFACTS = 100; // same as the website
 const size_t ROW_COUNT = 3;
 const int FILTER_TOP = 31;
@@ -127,6 +132,11 @@ public:
         if (output_.size() > maximum_ || length > maximum_ - output_.size()) {
             overflowed_ = true;
             return 0;
+        }
+        // Grow in small steps. By default the vector doubles its size, which needs
+        // far more memory than the response itself.
+        if (output_.size() + length > output_.capacity()) {
+            output_.reserve(output_.size() + length + 4096);
         }
         output_.insert(output_.end(), data, data + length);
         return length;
@@ -348,7 +358,7 @@ bool fetchResponse(
     return success;
 }
 
-bool fetchJson(const String& url, JsonDocument& document) {
+bool fetchJson(const String& url, JsonDocument& document) try {
     std::vector<uint8_t> body;
     if (!fetchResponse(url, MAX_JSON_BYTES, body)) {
         return false;
@@ -364,6 +374,9 @@ bool fetchJson(const String& url, JsonDocument& document) {
         return false;
     }
     return true;
+} catch (const std::bad_alloc&) {
+    Serial.printf("[APP UPDATE] Not enough memory for %s\n", url.c_str());
+    return false;
 }
 
 bool getString(JsonVariantConst value, String& output) {
@@ -1127,11 +1140,11 @@ bool loadReleaseDetails(
     const String& appId,
     const String& fallbackName,
     AppRelease& latest
-) {
+) try {
     JsonDocument response;
     if (!fetchJson(
             String("https://kangry.com/cyd-apps/index.php?action=app&id=") +
-                appId + "&limit=1&compact=1", // the full response can be too large
+                appId + "&limit=1&compact=1&api=" + UPDATER_API,
             response)) {
         return false;
     }
@@ -1208,6 +1221,27 @@ bool loadReleaseDetails(
         );
     }
     return foundValidRelease;
+} catch (const std::bad_alloc&) {
+    // Without this, one app that is too large would crash App Update at startup
+    // and make it impossible to install a newer App Update.
+    Serial.printf(
+        "[APP UPDATE] EXCLUDED app %s: not enough memory\n", appId.c_str()
+    );
+    return false;
+}
+
+// After a crash the ESP32 restarts App Update. Then only App Update itself is
+// listed, so that a newer version can always be installed.
+bool isSafeMode() {
+    switch (esp_reset_reason()) {
+        case ESP_RST_PANIC:
+        case ESP_RST_INT_WDT:
+        case ESP_RST_TASK_WDT:
+        case ESP_RST_WDT:
+            return true;
+        default:
+            return false;
+    }
 }
 
 bool loadAvailableApps() {
@@ -1244,6 +1278,9 @@ bool loadAvailableApps() {
             Serial.println(
                 "[APP UPDATE] EXCLUDED catalog entry: missing/invalid app_key"
             );
+            continue;
+        }
+        if (isSafeMode() && appId != CYD_APP_ID) {
             continue;
         }
         getString(application["name"], appName);
@@ -1873,7 +1910,9 @@ void setup() {
         failAndWait("Catalog unavailable", "Could not load the app catalog.");
     }
 
-    statusMessage = "Verified catalog loaded.";
+    statusMessage = isSafeMode()
+        ? "Restarted after a crash: only App Update is listed."
+        : "Verified catalog loaded.";
     appUpdateReady = true;
     drawScreen();
 }

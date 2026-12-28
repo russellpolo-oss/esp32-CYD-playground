@@ -43,7 +43,7 @@ MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 # Limit of websites with an index.php that cannot tell which files it has.
 OLD_WEBSITE_MAX_ARTIFACTS = 32
 # Older versions of App Update hide releases with more artifacts than this.
-UPDATER_MAX_ARTIFACTS = 16
+OLD_UPDATER_MAX_BYTES = 4096
 MAX_ASSET_PATH_LENGTH = 128
 ASSET_PATH_SEGMENT_PATTERN = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9 ._-]*$")
 IGNORED_ASSET_NAMES = {"thumbs.db", "desktop.ini"}
@@ -921,6 +921,46 @@ def upload_package(manifest, firmware_path, icon_path, assets, stored, limits):
     return payload
 
 
+def check_old_updaters(app_id):
+    """Stop if a release could lock out devices that have an older App Update.
+
+    Asks the website the way App Update 1.0.0 to 1.0.2 do. They must get a small
+    answer for App Update itself, and no files of any other application.
+    """
+    for key in dict.fromkeys(["app_update", app_id]):
+        for suffix in ("", "&limit=1"):
+            request = urllib.request.Request(
+                f"{WEBSITE_BASE_URL}/index.php?action=app&id="
+                f"{urllib.parse.quote(key, safe='')}{suffix}",
+                headers={"User-Agent": "ESP32HTTPClient"},
+            )
+            try:
+                with urllib.request.urlopen(
+                    request, timeout=HTTP_TIMEOUT_SECONDS
+                ) as response:
+                    body = response.read()
+            except urllib.error.HTTPError as error:
+                if error.code == 404:
+                    continue  # not published yet
+                raise PackageError(
+                    f"Could not check older App Update versions (HTTP {error.code})."
+                )
+            except OSError as error:
+                raise PackageError(f"Website unavailable: {error}")
+            payload = decode_json_response(body, "Older App Update check")
+            releases = payload.get("releases") if isinstance(payload, dict) else None
+            expected = 1 if key == "app_update" else 0
+            if (
+                not isinstance(releases, list)
+                or len(releases) != expected
+                or len(body) > OLD_UPDATER_MAX_BYTES
+            ):
+                raise PackageError(
+                    "Devices with an older App Update could crash on this website. "
+                    "Upload src/cyd-web-app/index.php to the website first."
+                )
+
+
 def fetch_stored_files(hashes):
     """Ask the website which files it has. Returns (set of SHA256, limits).
 
@@ -1117,6 +1157,7 @@ def main():
                 print("No published versions found.")
 
             # Also before the source version is changed.
+            check_old_updaters(metadata["CYD_APP_ID"])
             stored_files, upload_limits = find_stored_files(assets, icon_source)
 
             source_version = metadata["CYD_APP_VERSION"]
@@ -1147,13 +1188,6 @@ def main():
         print(f"ID:          {metadata['CYD_APP_ID']}")
         if assets:
             report_assets(asset_path, assets)
-            if len(assets) + 2 > UPDATER_MAX_ARTIFACTS:
-                print(
-                    f"WARNING: {len(assets) + 2} files including firmware and icon. "
-                    f"Older App Update versions accept {UPDATER_MAX_ARTIFACTS} "
-                    "and will not list this release.",
-                    file=sys.stderr,
-                )
         print()
 
         environment, environment_settings = select_environment(
