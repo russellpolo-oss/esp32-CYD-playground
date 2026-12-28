@@ -117,6 +117,21 @@ python scripts/set_factory_boot.py --port COM5
 
 Replace `COM5` with the device's serial port.
 
+The menu can also be updated without USB. Publish it with:
+
+```text
+python cyd-package.py --upload menu
+```
+
+`#define CYD_APP_INSTALL_TO "menu"` in `src/menu.cpp` adds the signed flag
+`"install_to": "menu"` to the manifest. App Update then writes the firmware to the menu
+partition instead of the SD card, and saves only `menu.json` there to remember the
+version. The first menu on a device still has to be installed by USB, because that also
+writes the partition table. The menu can be at most 384 KB.
+
+If the power fails while the menu is written, the device starts App Update again. Install
+the menu once more from there before returning to it.
+
 ## App updater
 
 Build the SD-card app updater with `pio run -e app-update` and upload it with

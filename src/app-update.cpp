@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <ctype.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
 #include <esp_system.h>
 #include <new>
 #include <stdint.h>
@@ -27,7 +29,7 @@
 #include <vector>
 
 #define CYD_APP_NAME "App Update"
-#define CYD_APP_VERSION "1.0.5"
+#define CYD_APP_VERSION "1.0.6"
 #define CYD_APP_ICON "art/unknown.jpg"
 #define CYD_APP_ID "app_update"
 
@@ -89,6 +91,7 @@ struct AppRelease {
     String installedVersion;
     std::vector<ArtifactDownload> artifacts;
     bool installed;
+    bool installToMenu; // the firmware goes to the menu partition, not the SD card
 };
 
 struct InstalledApp {
@@ -864,6 +867,18 @@ bool prepareRelease(
         return false;
     }
 
+    // Menu releases have no image_size, sha256 and imagefile fields, so that older
+    // App Update versions and the menu itself do not treat them as an application.
+    const bool installToMenu = !manifest["install_to"].isNull();
+    if (installToMenu &&
+        (manifest["install_to"] != "menu" || definitions.size() != 1)) {
+        Serial.printf(
+            "[APP UPDATE] EXCLUDED %s v%s: unsupported install_to release\n",
+            id.c_str(), version.c_str()
+        );
+        return false;
+    }
+
     std::vector<ArtifactDownload> artifacts;
     artifacts.reserve(definitions.size());
     bool hasFirmware = false;
@@ -980,11 +995,12 @@ bool prepareRelease(
             uint8_t legacySha[32];
             String manifestSha;
             const JsonVariantConst manifestSize = manifest["image_size"];
-            if (!getString(manifest["sha256"], manifestSha) ||
+            if (!installToMenu &&
+                (!getString(manifest["sha256"], manifestSha) ||
                 !parseSha256(manifestSha, legacySha) ||
                 memcmp(expectedDigest, legacySha, sizeof(legacySha)) != 0 ||
                 !manifestSize.is<uint32_t>() ||
-                manifestSize.as<uint32_t>() != size) {
+                manifestSize.as<uint32_t>() != size)) {
                 Serial.println("Legacy firmware metadata does not match the signed artifact");
                 Serial.printf(
                     "[APP UPDATE] EXCLUDED %s v%s: legacy image_size/SHA256 "
@@ -1053,6 +1069,7 @@ bool prepareRelease(
     app.id = id;
     app.name = name;
     app.version = version;
+    app.installToMenu = installToMenu;
     app.artifacts.swap(artifacts);
     Serial.printf(
         "[APP UPDATE] ACCEPTED %s v%s (%u artifact(s))\n",
@@ -1709,6 +1726,91 @@ bool replaceSdFile(const String& tempPath, const String& destinationPath) {
     return true;
 }
 
+// The partition of the menu, or null if this device has none or runs from it.
+const esp_partition_t* menuPartition() {
+    const esp_partition_t* partition = esp_partition_find_first(
+        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr
+    );
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    if (partition == nullptr || running == nullptr ||
+        partition->address == running->address) {
+        return nullptr;
+    }
+    return partition;
+}
+
+// True if the menu partition holds exactly this version of the menu.
+bool isMenuInstalled(const ArtifactDownload& artifact) {
+    const esp_partition_t* partition = menuPartition();
+    uint8_t expectedDigest[32];
+    if (partition == nullptr || artifact.size > partition->size ||
+        !parseSha256(artifact.sha256, expectedDigest)) {
+        return false;
+    }
+    mbedtls_sha256_context hash;
+    mbedtls_sha256_init(&hash);
+    bool valid = mbedtls_sha256_starts(&hash, 0) == 0;
+    uint8_t buffer[1024];
+    for (uint32_t offset = 0; valid && offset < artifact.size;) {
+        const uint32_t remaining = artifact.size - offset;
+        const size_t length =
+            remaining < sizeof(buffer) ? remaining : sizeof(buffer);
+        valid = esp_partition_read(partition, offset, buffer, length) == ESP_OK &&
+                mbedtls_sha256_update(&hash, buffer, length) == 0;
+        offset += length;
+    }
+    uint8_t actualDigest[32];
+    valid = valid && mbedtls_sha256_finish(&hash, actualDigest) == 0 &&
+            memcmp(actualDigest, expectedDigest, sizeof(actualDigest)) == 0;
+    mbedtls_sha256_free(&hash);
+    return valid;
+}
+
+// Copies a downloaded and verified file to the menu partition.
+bool writeMenuPartition(const String& path, const ArtifactDownload& artifact) {
+    const esp_partition_t* partition = menuPartition();
+    SdBusScope sdBus;
+    if (partition == nullptr || artifact.size > partition->size ||
+        !sdBus.ready()) {
+        return false;
+    }
+    File file = SD.open(path.c_str(), FILE_READ);
+    if (!file || file.size() != artifact.size) {
+        if (file) {
+            file.close();
+        }
+        return false;
+    }
+    const uint32_t sectorSize = 4096;
+    uint8_t buffer[1024]; // sectorSize is a multiple of this
+    bool valid = true;
+    for (uint32_t offset = 0; valid && offset < artifact.size;) {
+        const uint32_t remaining = artifact.size - offset;
+        const size_t length =
+            remaining < sizeof(buffer) ? remaining : sizeof(buffer);
+        valid = file.read(buffer, length) == length &&
+                (offset % sectorSize != 0 ||
+                    esp_partition_erase_range(
+                        partition, offset, sectorSize) == ESP_OK) &&
+                esp_partition_write(partition, offset, buffer, length) == ESP_OK;
+        offset += length;
+    }
+    file.close();
+    return valid;
+}
+
+bool installMenu(const ArtifactDownload& artifact) {
+    const String path = temporaryPath(artifact.relativePath);
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+        Serial.printf("[APP UPDATE] Writing the menu partition, attempt %d\n", attempt);
+        if (writeMenuPartition(path, artifact) && isMenuInstalled(artifact)) {
+            removeSdFile(path);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool installRelease(AppRelease& listedApp) {
     showMessage("Verifying release...", listedApp.name);
     AppRelease app = {};
@@ -1737,6 +1839,15 @@ bool installRelease(AppRelease& listedApp) {
         }
         totalBytes += artifact.size;
     }
+    if (app.installToMenu) {
+        const esp_partition_t* partition = menuPartition();
+        if (partition == nullptr || app.artifacts[0].size > partition->size) {
+            showError("Cannot install", partition == nullptr
+                ? "This device has no menu partition."
+                : "The menu is too large for its partition.");
+            return false;
+        }
+    }
 
     String manifestRelativePath = app.id + ".json";
     const String manifestTemp = temporaryPath(manifestRelativePath);
@@ -1751,7 +1862,9 @@ bool installRelease(AppRelease& listedApp) {
             static_cast<unsigned>(app.artifacts.size())
         );
         showMessage(title, app.artifacts[i].relativePath);
-        if (!isArtifactInstalled(app.artifacts[i])) {
+        if (app.installToMenu
+                ? !isMenuInstalled(app.artifacts[i])
+                : !isArtifactInstalled(app.artifacts[i])) {
             changedArtifacts.push_back(&app.artifacts[i]);
         }
     }
@@ -1785,6 +1898,18 @@ bool installRelease(AppRelease& listedApp) {
     }
 
     for (const ArtifactDownload* artifact : changedArtifacts) {
+        if (app.installToMenu) {
+            showMessage("Installing menu...", "Do not turn off the device.");
+            if (!installMenu(*artifact)) {
+                // The old menu is damaged now, but App Update still starts.
+                removeTemporaryFiles(app, manifestTemp);
+                showError("Menu not installed",
+                    "Do not return to the menu. Tap GET to try again.");
+                delay(5000);
+                return false;
+            }
+            continue;
+        }
         if (!replaceSdFile(
                 temporaryPath(artifact->relativePath),
                 absolutePath(artifact->relativePath))) {

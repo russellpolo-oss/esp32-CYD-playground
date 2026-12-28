@@ -112,6 +112,13 @@ Every artifact's size and SHA256 are independently checked. The release manifest
 firmware signatures are verified against the configured public key. Only after all checks
 pass is the release stored in a single database transaction.
 
+### Menu releases
+
+A release with `"install_to": "menu"` has one artifact, the firmware, which App Update
+1.0.6 and later write to the menu partition. It has no `imagefile`, `icon`, `image_size`
+and `sha256` fields at the top level. App Update 1.0.5 and earlier require them and so
+refuse the release, instead of saving the menu as an application. Do not add them.
+
 ## 6. Older App Update versions
 
 A device must always be able to install a newer App Update, whatever version it has.

@@ -16,6 +16,14 @@
 #include <esp_system.h>
 #include <mbedtls/sha256.h>
 
+// CYD Application Package Information
+#define CYD_APP_NAME       "menu"
+#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_ICON       "art/unknown.jpg"
+#define CYD_APP_ID "menu"
+// App Update writes this program to the menu partition instead of the SD card
+#define CYD_APP_INSTALL_TO "menu"
+
 namespace {
 
 const char SELECTOR_BOARD[] = "ESP32-2432S028R";

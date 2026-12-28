@@ -30,7 +30,7 @@ except ImportError:
 
 
 METADATA_KEYS = ("CYD_APP_NAME", "CYD_APP_VERSION", "CYD_APP_ICON", "CYD_APP_ID")
-OPTIONAL_METADATA_KEYS = ("CYD_APP_ASSETPATH",)
+OPTIONAL_METADATA_KEYS = ("CYD_APP_ASSETPATH", "CYD_APP_INSTALL_TO")
 SUPPORTED_ICON_FORMATS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 APPLICATION_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 SEMANTIC_VERSION_PATTERN = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
@@ -42,7 +42,9 @@ MAX_ARTIFACTS = 100
 MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 # Limit of websites with an index.php that cannot tell which files it has.
 OLD_WEBSITE_MAX_ARTIFACTS = 32
-# Older versions of App Update hide releases with more artifacts than this.
+# Size of the "selector" partition in partitions_menu.csv.
+MENU_PARTITION_BYTES = 0x60000
+# Largest answer that is safe for App Update 1.0.0 to 1.0.2.
 OLD_UPDATER_MAX_BYTES = 4096
 MAX_ASSET_PATH_LENGTH = 128
 ASSET_PATH_SEGMENT_PATTERN = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9 ._-]*$")
@@ -122,6 +124,11 @@ def read_metadata(source_path):
             "CYD_APP_ID must contain only letters, numbers, underscores, and hyphens, "
             "and must start with a letter or number."
         )
+    if "CYD_APP_INSTALL_TO" in metadata:
+        if metadata["CYD_APP_INSTALL_TO"] != "menu":
+            raise PackageError('CYD_APP_INSTALL_TO can only be "menu".')
+        if "CYD_APP_ASSETPATH" in metadata:
+            raise PackageError("The menu cannot have a CYD_APP_ASSETPATH.")
     return metadata
 
 
@@ -749,6 +756,14 @@ def create_upload_manifest(metadata, firmware_path, icon_path,
             "size": path.stat().st_size,
             "sha256": sha256_file(path),
         }
+    if metadata.get("CYD_APP_INSTALL_TO") == "menu":
+        # App Update writes the firmware to the menu partition. Without these fields,
+        # App Update versions that cannot do that refuse the release, and the menu
+        # does not list its own manifest as an application.
+        manifest["install_to"] = "menu"
+        for field in ("imagefile", "icon", "image_size", "sha256"):
+            del manifest[field]
+        del manifest["artifacts"]["icon"]
     return manifest
 
 
@@ -780,6 +795,8 @@ def verify_upload_package(manifest_path, firmware_path, icon_path,
         "firmware": (firmware_path, f"{app_id}.bin"),
         "icon": (icon_path, f"{app_id}.bmp"),
     }
+    if manifest.get("install_to") == "menu":
+        del expected_artifacts["icon"]
     for key, (path, sd_path) in assets.items():
         expected_artifacts[key] = (path, path.name)
         if artifacts.get(key, {}).get("path") != sd_path:
@@ -863,6 +880,7 @@ def upload_package(manifest, firmware_path, icon_path, assets, stored, limits):
         "icon": icon_path,
         **{key: path for key, (path, _) in assets.items()},
     }
+    files = {key: path for key, path in files.items() if key in manifest["artifacts"]}
     # The firmware is always sent, other files only if the website needs them.
     new_files = {
         key: path
@@ -1127,6 +1145,12 @@ def main():
 
         source_path = resolve_source(args.application, project_dir)
         metadata = read_metadata(source_path)
+        is_menu = metadata.get("CYD_APP_INSTALL_TO") == "menu"
+        if is_menu and not args.upload:
+            raise PackageError(
+                "The menu is not installed from the SD card. Publish it with --upload, "
+                "or install it by USB with: pio run -e menu -t upload"
+            )
         icon_source = resolve_icon(metadata["CYD_APP_ICON"], project_dir)
         deploy_dir = Path.home() / "Desktop" / "DEPLOY"
 
@@ -1203,6 +1227,12 @@ def main():
             project_dir,
         )
 
+        if is_menu and firmware_source.stat().st_size > MENU_PARTITION_BYTES:
+            raise PackageError(
+                f"The menu is {firmware_source.stat().st_size:,} bytes, but its "
+                f"partition has only {MENU_PARTITION_BYTES:,}."
+            )
+
         images_dir = deploy_dir / "images"
         deploy_dir.mkdir(parents=True, exist_ok=True)
         images_dir.mkdir(parents=True, exist_ok=True)
@@ -1268,13 +1298,14 @@ def main():
                     json.dumps(manifest, indent=4, ensure_ascii=False) + "\n",
                     encoding="utf-8",
                 )
-                verify_package(
-                    staged_manifest,
-                    staged_firmware,
-                    staged_icon,
-                    staged_firmware.stat().st_size,
-                    firmware_digest,
-                )
+                if not is_menu:
+                    verify_package(
+                        staged_manifest,
+                        staged_firmware,
+                        staged_icon,
+                        staged_firmware.stat().st_size,
+                        firmware_digest,
+                    )
                 _, validated_release_signature = verify_upload_package(
                     staged_manifest,
                     staged_firmware,
@@ -1291,13 +1322,19 @@ def main():
 
                 # Only replace the previous local package after every staged
                 # artifact, manifest field, and signature has been verified.
-                promote_upload_package(
-                    staged_manifest,
-                    staged_firmware,
-                    staged_icon,
-                    deploy_dir,
-                    app_id,
-                )
+                # The menu is not put in DEPLOY: its manifest on an SD card tells
+                # App Update that this version is already on the device.
+                if is_menu:
+                    firmware_destination = staged_firmware
+                    icon_destination = staged_icon
+                else:
+                    promote_upload_package(
+                        staged_manifest,
+                        staged_firmware,
+                        staged_icon,
+                        deploy_dir,
+                        app_id,
+                    )
 
                 print("Uploading package...")
                 upload_response = upload_package(
@@ -1316,6 +1353,8 @@ def main():
             print(f"\nApplication: {metadata['CYD_APP_NAME']}")
             print(f"Version: {metadata['CYD_APP_VERSION']}")
             print("PACKAGE SUCCESSFUL")
+            if is_menu:
+                return 0
             print(display_path(manifest_destination))
             print(display_path(firmware_destination))
             print(display_path(icon_destination))
