@@ -12,8 +12,8 @@
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "Fractal"
-#define CYD_APP_VERSION    "1.0.0"
-#define CYD_APP_ICON       "art/unknown.jpg"
+#define CYD_APP_VERSION    "1.0.1"
+#define CYD_APP_ICON       "art/mandelbrot.png"
 #define CYD_APP_ID "fractal"
 
 

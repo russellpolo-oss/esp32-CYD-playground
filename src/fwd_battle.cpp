@@ -23,8 +23,8 @@
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "Fighter Wizard Thief"
-#define CYD_APP_VERSION    "1.0.2"
-#define CYD_APP_ICON       "art/unknown.jpg"
+#define CYD_APP_VERSION    "1.0.3"
+#define CYD_APP_ICON       "art/fwd_fighter.png"
 #define CYD_APP_ID "fwd_battle"
 // SD card folder that cyd-package.py uploads with the app
 #define CYD_APP_ASSETPATH  "/FWD"
