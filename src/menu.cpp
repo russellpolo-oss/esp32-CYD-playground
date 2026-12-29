@@ -18,7 +18,7 @@
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "menu"
-#define CYD_APP_VERSION    "1.0.0"
+#define CYD_APP_VERSION    "1.0.1"
 #define CYD_APP_ICON       "art/unknown.jpg"
 #define CYD_APP_ID "menu"
 // App Update writes this program to the menu partition instead of the SD card
@@ -37,6 +37,11 @@ const uint8_t SELECTOR_ROWS_PER_PAGE = 3;
 const int SELECTOR_LIST_TOP = 40;
 const int SELECTOR_ROW_HEIGHT = 44;
 const int SELECTOR_ICON_SIZE = 40;
+const int SELECTOR_ICON_FILE_SIZE = 64; // pixels, as made by cyd-package.py
+const size_t SELECTOR_ICON_BYTES =
+    SELECTOR_ICON_SIZE * SELECTOR_ICON_SIZE * sizeof(uint16_t);
+// Icons stay in memory as long as this much remains free for everything else.
+const uint32_t SELECTOR_MIN_FREE_HEAP = 60 * 1024;
 const int SELECTOR_FOOTER_TOP = 176;
 
 struct SelectorApp {
@@ -51,6 +56,9 @@ struct SelectorApp {
 };
 
 SelectorApp selectorApps[SELECTOR_MAX_APPS];
+uint16_t* selectorIconCache[SELECTOR_MAX_APPS] = {}; // null: not in memory
+bool selectorIconMissing[SELECTOR_MAX_APPS] = {};    // no valid file, do not retry
+bool selectorIconShown[SELECTOR_MAX_APPS] = {};      // false: still to be loaded
 char selectorInstalledAppId[32] = {};
 char selectorInstalledAppName[64] = {};
 char selectorInstalledAppVersion[24] = {};
@@ -504,79 +512,132 @@ void selectorDrawMissingIcon(int x, int y) {
     tft.print("?");
 }
 
-void selectorDrawIcon(const char* relativePath, int x, int y) {
-    selectorDrawMissingIcon(x, y);
-
-    if (!selectorSelectSdBus()) {
-        Serial.println("ERROR: Could not select SD card SPI bus for icon");
-        selectorSelectTouchBus();
-        return;
-    }
-
+// Reads a 64x64 BMP and scales it to the size on the screen.
+bool selectorReadIcon(const char* relativePath, uint16_t* pixels) {
     char path[112];
-    if (relativePath[0] == '/') {
-        snprintf(path, sizeof(path), "%s", relativePath);
-    } else {
-        snprintf(path, sizeof(path), "/%s", relativePath);
-    }
-
+    snprintf(
+        path, sizeof(path), "%s%s", relativePath[0] == '/' ? "" : "/", relativePath
+    );
     File icon = SD.open(path, FILE_READ);
-    uint8_t header[54];
-    bool validBmp = icon && icon.read(header, sizeof(header)) == sizeof(header);
-    uint32_t pixelOffset = 0;
-    int32_t bmpWidth = 0;
-    int32_t bmpHeight = 0;
-    bool topDown = false;
+    if (!icon) {
+        return false;
+    }
+    icon.setBufferSize(4096); // reads several SD card sectors at once
 
-    if (validBmp) {
-        pixelOffset = selectorReadLe32(header + 10);
-        bmpWidth = static_cast<int32_t>(selectorReadLe32(header + 18));
-        bmpHeight = static_cast<int32_t>(selectorReadLe32(header + 22));
-        topDown = bmpHeight < 0;
+    uint8_t header[54];
+    bool valid = icon.read(header, sizeof(header)) == sizeof(header);
+    bool topDown = false;
+    if (valid) {
+        const int32_t width = static_cast<int32_t>(selectorReadLe32(header + 18));
+        const int32_t height = static_cast<int32_t>(selectorReadLe32(header + 22));
         const uint16_t bitsPerPixel =
             static_cast<uint16_t>(header[28]) |
             (static_cast<uint16_t>(header[29]) << 8);
-        const uint32_t compression = selectorReadLe32(header + 30);
-        validBmp = header[0] == 'B' && header[1] == 'M' &&
-                   bmpWidth == 64 &&
-                   (topDown ? -bmpHeight : bmpHeight) == 64 &&
-                   bitsPerPixel == 24 && compression == 0;
+        topDown = height < 0;
+        valid = header[0] == 'B' && header[1] == 'M' &&
+                width == SELECTOR_ICON_FILE_SIZE &&
+                (topDown ? -height : height) == SELECTOR_ICON_FILE_SIZE &&
+                bitsPerPixel == 24 && selectorReadLe32(header + 30) == 0;
+    }
+    const uint32_t pixelOffset = valid ? selectorReadLe32(header + 10) : 0;
+    if (valid && pixelOffset != sizeof(header)) {
+        valid = icon.seek(pixelOffset);
     }
 
-    if (validBmp) {
-        const uint32_t rowStride = ((static_cast<uint32_t>(bmpWidth) * 3 + 3) / 4) * 4;
-        uint8_t rowBytes[64 * 3];
-        uint16_t scaledRow[SELECTOR_ICON_SIZE];
-        for (int outputY = 0; outputY < SELECTOR_ICON_SIZE; ++outputY) {
-            const int sourceY = (outputY * 64) / SELECTOR_ICON_SIZE;
-            const int storedY = topDown ? sourceY : 63 - sourceY;
-            if (!icon.seek(pixelOffset + static_cast<uint32_t>(storedY) * rowStride) ||
-                icon.read(rowBytes, sizeof(rowBytes)) != sizeof(rowBytes)) {
-                validBmp = false;
-                break;
-            }
+    // Read all rows in one go. BMP rows are stored from bottom to top, and seeking
+    // backwards for each row is slow on an SD card.
+    const size_t rowBytes = SELECTOR_ICON_FILE_SIZE * 3; // needs no padding
+    const size_t imageBytes = rowBytes * SELECTOR_ICON_FILE_SIZE;
+    uint8_t* image = valid ? static_cast<uint8_t*>(malloc(imageBytes)) : nullptr;
+    valid = image != nullptr && icon.read(image, imageBytes) == imageBytes;
+    icon.close();
 
-            for (int outputX = 0; outputX < SELECTOR_ICON_SIZE; ++outputX) {
-                const int sourceX = (outputX * 64) / SELECTOR_ICON_SIZE;
-                const uint8_t* bgr = rowBytes + sourceX * 3;
-                scaledRow[outputX] = tft.color565(bgr[2], bgr[1], bgr[0]);
-            }
-            tft.drawRGBBitmap(x, y + outputY, scaledRow, SELECTOR_ICON_SIZE, 1);
+    for (int y = 0; valid && y < SELECTOR_ICON_SIZE; ++y) {
+        const int sourceY = (y * SELECTOR_ICON_FILE_SIZE) / SELECTOR_ICON_SIZE;
+        const int storedY =
+            topDown ? sourceY : SELECTOR_ICON_FILE_SIZE - 1 - sourceY;
+        for (int x = 0; x < SELECTOR_ICON_SIZE; ++x) {
+            const int sourceX = (x * SELECTOR_ICON_FILE_SIZE) / SELECTOR_ICON_SIZE;
+            const uint8_t* bgr = image + storedY * rowBytes + sourceX * 3;
+            pixels[y * SELECTOR_ICON_SIZE + x] =
+                tft.color565(bgr[2], bgr[1], bgr[0]);
         }
     }
+    free(image);
+    return valid;
+}
 
-    if (!validBmp) {
-        Serial.printf("Could not load 64x64 BMP icon: %s\n", path);
-    }
-    if (icon) {
-        icon.close();
-    }
-    if (!selectorSelectTouchBus()) {
-        Serial.println("ERROR: Could not restore touchscreen SPI bus");
-    }
-    if (!validBmp) {
+int selectorRowTop(int index) {
+    return SELECTOR_LIST_TOP +
+           (index % SELECTOR_ROWS_PER_PAGE) * SELECTOR_ROW_HEIGHT;
+}
+
+// Draws the icon if it is in memory, or an empty box that is filled in later by
+// selectorLoadNextIcon().
+void selectorDrawIcon(int index) {
+    const int x = 8;
+    const int y = selectorRowTop(index) + 1;
+    selectorIconShown[index] = true;
+    if (selectorIconCache[index] != nullptr) {
+        tft.drawRGBBitmap(
+            x, y, selectorIconCache[index], SELECTOR_ICON_SIZE, SELECTOR_ICON_SIZE
+        );
+    } else if (selectorIconMissing[index]) {
         selectorDrawMissingIcon(x, y);
+    } else {
+        tft.fillRect(x, y, SELECTOR_ICON_SIZE, SELECTOR_ICON_SIZE, ILI9341_BLACK);
+        selectorIconShown[index] = false;
     }
+}
+
+// Loads one icon of the current page. Returns false if there is nothing to load.
+// One at a time, because the touchscreen cannot be read while the SD card is in use.
+bool selectorLoadNextIcon() {
+    int index = selectorPage * SELECTOR_ROWS_PER_PAGE;
+    const int end = index + SELECTOR_ROWS_PER_PAGE;
+    while (index < end && index < selectorAppCount && selectorIconShown[index]) {
+        ++index;
+    }
+    if (index >= end || index >= selectorAppCount) {
+        return false;
+    }
+
+    const uint32_t startMs = millis();
+    uint16_t* pixels = static_cast<uint16_t*>(malloc(SELECTOR_ICON_BYTES));
+    bool loaded = false;
+    if (pixels != nullptr) {
+        if (selectorSelectSdBus()) {
+            loaded = selectorReadIcon(selectorApps[index].iconPath, pixels);
+        }
+        if (!selectorSelectTouchBus()) {
+            Serial.println("ERROR: Could not restore touchscreen SPI bus");
+        }
+    }
+    if (!loaded) {
+        Serial.printf(
+            "Could not load 64x64 BMP icon: %s\n", selectorApps[index].iconPath
+        );
+        free(pixels);
+        pixels = nullptr;
+        selectorIconMissing[index] = true;
+    }
+
+    selectorIconCache[index] = pixels;
+    selectorDrawIcon(index);
+    const uint32_t freeHeap = ESP.getFreeHeap();
+    const bool keep = loaded && freeHeap >= SELECTOR_MIN_FREE_HEAP;
+    if (loaded && !keep) {
+        free(pixels);
+        selectorIconCache[index] = nullptr;
+    }
+    Serial.printf(
+        "Icon %s: %lu ms, %s, %lu bytes free\n",
+        selectorApps[index].id,
+        static_cast<unsigned long>(millis() - startMs),
+        keep ? "kept in memory" : "not kept",
+        static_cast<unsigned long>(freeHeap)
+    );
+    return true;
 }
 
 void selectorDrawButton(const char* label, int x, int width, uint16_t color) {
@@ -630,7 +691,7 @@ void selectorDrawAppRow(int index) {
     }
 
     const SelectorApp& app = selectorApps[index];
-    const int y = SELECTOR_LIST_TOP + row * SELECTOR_ROW_HEIGHT;
+    const int y = selectorRowTop(index);
     const bool selected = index == selectorSelectedApp;
     const bool installed = selectorAppMatchesInstalled(app);
     const uint16_t background = selected ? ILI9341_DARKCYAN : ILI9341_DARKGREY;
@@ -640,7 +701,7 @@ void selectorDrawAppRow(int index) {
         4, y, SCREEN_WIDTH - 8, 42, 4,
         selected ? ILI9341_YELLOW : ILI9341_DARKGREY
     );
-    selectorDrawIcon(app.iconPath, 8, y + 1);
+    selectorDrawIcon(index);
 
     tft.setTextColor(ILI9341_WHITE);
     const uint8_t nameSize = strlen(app.name) <= static_cast<size_t>(textWidth / 12)
@@ -1194,13 +1255,12 @@ void selectorLoop() {
     }
 
     const bool touched = ts.touched();
-    if (!touched) {
-        selectorTouchWasDown = false;
-        delay(10);
-        return;
-    }
-    if (selectorTouchWasDown) {
-        delay(10);
+    if (!touched || selectorTouchWasDown) {
+        selectorTouchWasDown = touched;
+        // Touches are checked between icons, so a button works before all are loaded
+        if (!selectorLoadNextIcon()) {
+            delay(10);
+        }
         return;
     }
     selectorTouchWasDown = true;
