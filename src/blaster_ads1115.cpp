@@ -7,8 +7,8 @@
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "blaster"
-#define CYD_APP_VERSION    "1.0.4"
-#define CYD_APP_ICON       "art/unknown.jpg"
+#define CYD_APP_VERSION    "1.0.5"
+#define CYD_APP_ICON       "art/blaster.png"
 #define CYD_APP_ID "blaster_ads1115"
 
 
