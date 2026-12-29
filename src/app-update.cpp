@@ -29,7 +29,7 @@
 #include <vector>
 
 #define CYD_APP_NAME "App Update"
-#define CYD_APP_VERSION "1.0.6"
+#define CYD_APP_VERSION "1.0.7"
 #define CYD_APP_ICON "art/unknown.jpg"
 #define CYD_APP_ID "app_update"
 
