@@ -103,13 +103,23 @@ pio run -e menu
 pio run -e menu -t upload
 ```
 
-After a successful `menu` upload, the upload hook explicitly writes the built
-partition table and clears its OTA boot-metadata region. The ESP32 bootloader
-then starts the factory selector on the next reset. Other PlatformIO
+The upload also builds App Update and installs it in the app partition, replacing the
+app that was there. After a successful `menu` upload, the upload hook explicitly writes
+the built partition table and App Update, and clears the OTA boot-metadata region. The
+ESP32 bootloader then starts the factory selector on the next reset. Other PlatformIO
 environments are unchanged.
 
-If needed, perform that final partition-table and boot-metadata step manually
-after uploading the menu firmware:
+The menu remembers the installed app in NVS, in the namespace `cyd-menu`. The upload does
+not write there, because NVS also holds the saved Wi-Fi passwords. Instead it leaves a
+record in the last 4 KB of the app partition. At its next start the menu checks it, saves
+App Update as the installed app in NVS, and erases the record.
+
+An installed app that is not on the SD card is listed first in the menu and can be
+launched. So a new device with an empty SD card can start App Update, which offers only
+itself until it is on the SD card, and then all other apps.
+
+If needed, perform that final step manually after uploading the menu firmware and
+building App Update with `pio run -e app-update`:
 
 ```text
 python scripts/set_factory_boot.py --port COM5
@@ -136,10 +146,16 @@ the menu once more from there before returning to it.
 
 Build the SD-card app updater with `pio run -e app-update` and upload it with
 `pio run -e app-update -t upload`. It uses the saved Wi-Fi credentials and
-mounted SD card, then loads the app catalog. The default `UPDATED`
+mounted SD card (see below if there are none), then loads the app catalog. The default `UPDATED`
 view lists installed apps with newer releases;
 `NEW` shows apps without a root manifest on the SD card, and `ALL` shows every
-catalog app. Downloads are SHA-256 checked before replacing files.
+catalog app. While App Update itself has no manifest on the SD card, it is the only app
+offered. Downloads are SHA-256 checked before replacing files.
 When an app is selected for installation, its release and firmware signatures are verified using the public key embedded in
 `src/app-update.cpp`. Manifests are saved in the SD-card root, and artifact
 paths follow the signed manifest.
+
+If no saved network works, App Update lists the networks it finds and asks for the
+password with the on-screen keyboard. After a successful login it saves the network the
+same way as WiFi Login: in NVS, next to the networks already there, and as readable text
+in `wifi-logins.txt` on the SD card.

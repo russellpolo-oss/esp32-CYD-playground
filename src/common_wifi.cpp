@@ -83,10 +83,11 @@ size_t loadSavedPasswords(std::map<String, String>& saved) {
 
 namespace {
 
-void displayWifiError(const char* title, const char* detail) {
+bool failLogin(const char* title, const char* detail, bool waitOnError) {
   Serial.println(title);
-  if (detail != nullptr) {
-    Serial.println(detail);
+  Serial.println(detail);
+  if (!waitOnError) {
+    return false;
   }
 
   tft.fillScreen(ILI9341_BLACK);
@@ -95,16 +96,17 @@ void displayWifiError(const char* title, const char* detail) {
   tft.setTextSize(2);
   tft.setCursor(8, 12);
   tft.println(title);
-  if (detail != nullptr) {
-    tft.setTextColor(ILI9341_WHITE);
-    tft.println();
-    tft.println(detail);
+  tft.setTextColor(ILI9341_WHITE);
+  tft.println();
+  tft.println(detail);
+  while (true) {
+    delay(1000);
   }
 }
 
 } // namespace
 
-bool autoLoginToWifi() {
+bool autoLoginToWifi(bool waitOnError) {
   std::map<String, String> saved;
   size_t savedCount = loadSavedPasswords(saved);
 
@@ -113,11 +115,9 @@ bool autoLoginToWifi() {
   delay(500);
 
   if (savedCount == 0) {
-    displayWifiError("No saved Wi-Fi credentials",
-                     "Add a network from the Wi-Fi Login app first.");
-    while (true) {
-      delay(1000);
-    }
+    return failLogin("No saved Wi-Fi credentials",
+                     "Add a network from the Wi-Fi Login app first.",
+                     waitOnError);
   }
 
   Serial.printf("Scanning for %d saved network(s)...\n", (int)savedCount);
@@ -125,10 +125,8 @@ bool autoLoginToWifi() {
 
   if (count <= 0) {
     WiFi.scanDelete();
-    displayWifiError("Wi-Fi scan failed", "No networks could be scanned.");
-    while (true) {
-      delay(1000);
-    }
+    return failLogin("Wi-Fi scan failed", "No networks could be scanned.",
+                     waitOnError);
   }
 
   // Pick the strongest signal network we hold credentials for.
@@ -157,11 +155,9 @@ bool autoLoginToWifi() {
   WiFi.scanDelete();
 
   if (targetSSID.isEmpty()) {
-    displayWifiError("No saved networks found",
-                     "None of the stored credentials match a network here.");
-    while (true) {
-      delay(1000);
-    }
+    return failLogin("No saved networks found",
+                     "None of the stored credentials match a network here.",
+                     waitOnError);
   }
 
   Serial.printf("Connecting to '%s' (%d dBm)...\n", targetSSID.c_str(),
@@ -184,11 +180,9 @@ bool autoLoginToWifi() {
   Serial.println();
 
   if (WiFi.status() != WL_CONNECTED) {
-    displayWifiError("Wi-Fi login failed",
-                     "Could not connect to the saved network.");
-    while (true) {
-      delay(1000);
-    }
+    return failLogin("Wi-Fi login failed",
+                     "Could not connect to the saved network.",
+                     waitOnError);
   }
 
   Serial.printf("Connected to '%s'. IP: %s RSSI: %d\n", targetSSID.c_str(),

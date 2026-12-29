@@ -19,7 +19,8 @@ size_t loadSavedPasswords(std::map<String, String>& saved);
 // Scan for networks, pick the strongest signal one we have stored
 // credentials for, and connect. Returns true when connected. On
 // failure it reports the reason to Serial and the display, then
-// blocks forever waiting for a reset.
-bool autoLoginToWifi();
+// blocks forever waiting for a reset. With waitOnError = false it
+// returns false instead, so the app can ask for another network.
+bool autoLoginToWifi(bool waitOnError = true);
 
 #endif // COMMON_WIFI_H

@@ -15,6 +15,7 @@
 // Layout:
 //   Row 1: letter keys (a-z, or A-Z in caps,
 //          0-9 in numbers, symbols in sym mode)
+//          Password entry has all symbols, in 3 rows.
 //   Row 2: mode buttons "abc" "caps" "123" "sym"
 //          + backspace (arrow icon) + OK
 //
@@ -43,6 +44,7 @@ struct CydKbState {
   int x, y, width, height;
   CydKbMode mode;
   bool wasTouched;
+  bool allSymbols;
 };
 
 namespace cyd_kb {
@@ -64,13 +66,16 @@ int keyCount = 0;
 const char LOWER[] = "abcdefghijklmnopqrstuvwxyz";
 const char DIGITS[] = "0123456789";
 const char SYMS[] = "!@#$%^&*()";
+// Every ASCII symbol. With the 7 keys of the mode row this fits in keys[].
+const char ALL_SYMS[] = "!@#$%^&*()-_=+[]{}\\|;:'\",.<>/?`~";
+const int ALL_SYMS_PER_ROW = 11;
 
 // Characters for the letter row based on mode.
-const char* rowChars(CydKbMode mode) {
-  switch (mode) {
+const char* rowChars(const CydKbState& kb) {
+  switch (kb.mode) {
     case KB_MODE_CAPS: return LOWER; // upper-cased when drawn/inserted
     case KB_MODE_NUM: return DIGITS;
-    case KB_MODE_SYM: return SYMS;
+    case KB_MODE_SYM: return kb.allSymbols ? ALL_SYMS : SYMS;
     default: return LOWER;
   }
 }
@@ -131,7 +136,7 @@ void layout(CydKbState& kb) {
 
   // Letter rows: row 1 = a-m, row 2 = n-z.
   // Numbers/symbols use a single row of smaller keys.
-  const char* chars = rowChars(kb.mode);
+  const char* chars = rowChars(kb);
   int count = strlen(chars);
 
   if (kb.mode == KB_MODE_ABC || kb.mode == KB_MODE_CAPS) {
@@ -157,6 +162,17 @@ void layout(CydKbState& kb) {
       int ky = kb.y + row * (row1H + gap);
       addKey(label, insert, 0, KB_MODE_ABC,
              kb.x + col * (keyW + gap), ky, keyW, row1H);
+    }
+  } else if (kb.mode == KB_MODE_SYM && kb.allSymbols) {
+    // Three rows in the height of the two letter rows.
+    const int rowH = (2 * row1H - gap) / 3;
+    const int keyW = (kb.width - gap * (ALL_SYMS_PER_ROW - 1)) / ALL_SYMS_PER_ROW;
+
+    for (int c = 0; c < count; c++) {
+      char label[2] = { chars[c], '\0' };
+      addKey(label, chars[c], 0, KB_MODE_ABC,
+             kb.x + (c % ALL_SYMS_PER_ROW) * (keyW + gap),
+             kb.y + (c / ALL_SYMS_PER_ROW) * (rowH + gap), keyW, rowH);
     }
   } else {
     // Single row for numbers/symbols.
@@ -223,15 +239,18 @@ void redraw(Adafruit_ILI9341& tft, CydKbState& kb) {
 
 char cydKeyboardBuffer[CYD_KB_MAX_LEN + 1];
 
+// allSymbols is for passwords. Leave it off for text that is used as a file name.
 void cydKeyboardBegin(Adafruit_ILI9341& tft, XPT2046_Touchscreen& ts,
                       CydKbState& kb,
-                      int x, int y, int width, int height) {
+                      int x, int y, int width, int height,
+                      bool allSymbols = false) {
   kb.x = x;
   kb.y = y;
   kb.width = width;
   kb.height = height;
   kb.mode = KB_MODE_ABC;
   kb.wasTouched = false;
+  kb.allSymbols = allSymbols;
   cydKeyboardBuffer[0] = '\0';
 
   tft.fillRect(x, y, width, height, ILI9341_BLACK);

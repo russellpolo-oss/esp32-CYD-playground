@@ -3,11 +3,13 @@
 #include "common_touch.cpp"
 #include "common_sdcard.h"
 #include "common_touch.h"
+#include "common_keyboard.h"
 #include "common_wifi.h"
 
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <NetworkClientSecure.h>
+#include <Preferences.h>
 #include <SD.h>
 #include <SPI.h>
 #include <WiFi.h>
@@ -20,6 +22,7 @@
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <esp_system.h>
+#include <map>
 #include <new>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,7 +32,7 @@
 #include <vector>
 
 #define CYD_APP_NAME "App Update"
-#define CYD_APP_VERSION "1.0.7"
+#define CYD_APP_VERSION "1.0.8"
 #define CYD_APP_ICON "art/unknown.jpg"
 #define CYD_APP_ID "app_update"
 
@@ -1337,13 +1340,28 @@ bool loadAvailableApps() {
     return true;
 }
 
+// True until App Update itself is on the SD card. A new device starts with only the
+// copy in the app partition, which is lost as soon as the menu installs another app.
+bool isUpdaterMissingOnSd() {
+    for (const AppRelease& app : availableApps) {
+        if (app.id == CYD_APP_ID) {
+            return !app.installed;
+        }
+    }
+    return false;
+}
+
 void rebuildVisibleApps() {
     visibleApps.clear();
+    const bool onlyUpdater = isUpdaterMissingOnSd();
     size_t installedCount = 0;
     size_t updatedCount = 0;
     size_t newCount = 0;
     for (size_t i = 0; i < availableApps.size(); ++i) {
         const AppRelease& app = availableApps[i];
+        if (onlyUpdater && app.id != CYD_APP_ID) {
+            continue;
+        }
         if (app.installed) {
             ++installedCount;
             if (compareVersions(app.version, app.installedVersion) > 0) {
@@ -1995,6 +2013,239 @@ void handleTouch(int x, int y) {
     }
 }
 
+// Wi-Fi setup, shown when no saved network works. The scan list, password page and
+// storage are copied from wifi-login.cpp, so that a new device needs only App Update.
+
+struct WifiNetwork {
+    String ssid;
+    int rssi;
+    wifi_auth_mode_t security;
+};
+
+const size_t WIFI_ROWS = 7;
+const int WIFI_LIST_TOP = 50;
+const int WIFI_ROW_HEIGHT = 23;
+const int WIFI_BACK_X = 250;
+const uint32_t WIFI_RESCAN_MS = 30000;
+const uint32_t WIFI_CONNECT_TIMEOUT_MS = 15000;
+
+bool readTouch(int& x, int& y) {
+    if (!ts.touched()) {
+        return false;
+    }
+    const TS_Point point = ts.getPoint();
+    x = constrain(map(point.x, 200, 3800, 0, 319), 0, 319);
+    y = constrain(map(point.y, 200, 3800, 0, 239), 0, 239);
+    return true;
+}
+
+// Otherwise the same touch would also press something on the next page.
+void waitForTouchRelease() {
+    while (ts.touched()) {
+        delay(10);
+    }
+    delay(50);
+}
+
+// Same format as wifi-login.cpp: [length:1][ssid]['\0'][password]['\0']...
+bool savePasswordToNvs(const String& ssid, const String& password) {
+    std::map<String, String> saved;
+    loadSavedPasswords(saved); // keep the other networks
+    saved[ssid] = password;
+
+    std::vector<uint8_t> data;
+    for (const auto& entry : saved) {
+        data.push_back(static_cast<uint8_t>(entry.first.length()));
+        for (size_t i = 0; i < entry.first.length(); ++i) {
+            data.push_back(static_cast<uint8_t>(entry.first[i]));
+        }
+        data.push_back(0);
+        for (size_t i = 0; i < entry.second.length(); ++i) {
+            data.push_back(static_cast<uint8_t>(entry.second[i]));
+        }
+        data.push_back(0);
+    }
+
+    Preferences preferences;
+    if (!preferences.begin("wifi_creds", false)) {
+        return false;
+    }
+    const size_t written = preferences.putBytes("keys", data.data(), data.size());
+    preferences.end();
+    return written == data.size();
+}
+
+// WiFi Login imports this file, so the login also works after NVS was erased.
+bool appendPasswordToSdCard(const String& ssid, const String& password) {
+    SdBusScope sdBus;
+    if (!sdBus.ready()) {
+        return false;
+    }
+    File file = SD.open("/wifi-logins.txt", FILE_APPEND);
+    if (!file) {
+        return false;
+    }
+    if (file.size() == 0) {
+        file.println("ssid\tpassword");
+    }
+    const String line = ssid + "\t" + password;
+    const bool saved = file.println(line) >= line.length();
+    file.close();
+    return saved;
+}
+
+std::vector<WifiNetwork> scanWifiNetworks() {
+    showMessage("Scanning Wi-Fi...");
+    std::vector<WifiNetwork> networks;
+    const int count = WiFi.scanNetworks(false, true); // strongest first
+    for (int i = 0; i < count && networks.size() < WIFI_ROWS; ++i) {
+        const String ssid = WiFi.SSID(i);
+        bool skip = ssid.isEmpty(); // hidden
+        for (const WifiNetwork& network : networks) {
+            skip = skip || network.ssid == ssid; // more access points, same network
+        }
+        if (!skip) {
+            networks.push_back({ssid, WiFi.RSSI(i), WiFi.encryptionType(i)});
+        }
+    }
+    WiFi.scanDelete();
+    return networks;
+}
+
+void drawWifiNetworks(const std::vector<WifiNetwork>& networks) {
+    tft.fillScreen(ILI9341_BLACK);
+    tft.setTextWrap(false);
+    tft.fillRect(0, 0, 320, 30, ILI9341_BLUE);
+    drawFittedText("Choose Wi-Fi network", 8, 7, 304, 2, ILI9341_WHITE);
+    drawFittedText("SSID", 8, 36, 100, 1, ILI9341_YELLOW);
+    drawFittedText("SIGNAL", 200, 36, 60, 1, ILI9341_YELLOW);
+    drawFittedText("SECURITY", 263, 36, 57, 1, ILI9341_YELLOW);
+    for (size_t row = 0; row < networks.size(); ++row) {
+        const int y = WIFI_LIST_TOP + static_cast<int>(row) * WIFI_ROW_HEIGHT;
+        const WifiNetwork& network = networks[row];
+        drawFittedText(network.ssid, 8, y + 3, 186, 2, ILI9341_WHITE);
+        drawFittedText(String(signalPercent(network.rssi)) + "%", 200, y + 7, 60, 1,
+            network.rssi > -65 ? ILI9341_GREEN
+                : network.rssi > -80 ? ILI9341_YELLOW : ILI9341_RED);
+        drawFittedText(securityName(network.security), 263, y + 7, 57, 1,
+            ILI9341_CYAN);
+        tft.drawFastHLine(5, y + WIFI_ROW_HEIGHT - 1, 310, ILI9341_DARKGREY);
+    }
+    drawFittedText(
+        networks.empty() ? "No networks found" : "Tap your network",
+        8, NAV_TOP + 7, 220, 1, ILI9341_CYAN
+    );
+    drawButton("RESCAN", 236, NAV_TOP, 80, 22, ILI9341_BLUE);
+}
+
+// Password page with the on-screen keyboard. Returns false for BACK.
+bool enterWifiPassword(const String& ssid, String& password) {
+    tft.fillScreen(ILI9341_BLACK);
+    tft.fillRect(0, 0, 320, 30, ILI9341_BLUE);
+    drawFittedText("Login to " + ssid, 8, 7, WIFI_BACK_X - 14, 2, ILI9341_WHITE);
+    drawButton("BACK", WIFI_BACK_X, 3, 66, 24, ILI9341_DARKGREY);
+    tft.drawRect(8, 38, 304, 24, ILI9341_WHITE);
+    drawFittedText("Password:", 12, 46, 60, 1, ILI9341_YELLOW);
+
+    CydKbState keyboard;
+    cydKeyboardBegin(tft, ts, keyboard, 0, 66, 320, 174, true);
+    size_t shownLength = 0;
+    while (true) {
+        if (cydKeyboardUpdate(tft, ts, keyboard) == 1) {
+            password = cydKeyboardBuffer;
+            waitForTouchRelease();
+            return true;
+        }
+        int x = 0;
+        int y = 0;
+        if (readTouch(x, y) && y < 30 && x >= WIFI_BACK_X) {
+            waitForTouchRelease();
+            return false;
+        }
+        const size_t length = strlen(cydKeyboardBuffer);
+        if (length != shownLength) {
+            shownLength = length;
+            tft.fillRect(72, 39, 239, 22, ILI9341_BLACK);
+            // Show the end of a long password, where the typing happens
+            const size_t shown = 39;
+            drawFittedText(
+                cydKeyboardBuffer + (length > shown ? length - shown : 0),
+                74, 46, 236, 1, ILI9341_WHITE
+            );
+        }
+        delay(20);
+    }
+}
+
+bool connectToWifi(const String& ssid, const String& password) {
+    showMessage("Connecting...", ssid);
+    WiFi.begin(ssid.c_str(), password.c_str());
+    const uint32_t started = millis();
+    while (WiFi.status() != WL_CONNECTED &&
+           millis() - started < WIFI_CONNECT_TIMEOUT_MS) {
+        delay(250);
+    }
+    if (WiFi.status() == WL_CONNECTED) {
+        return true;
+    }
+    WiFi.disconnect(); // a scan fails while it is still trying to connect
+    return false;
+}
+
+// Returns once the device is connected.
+void setUpWifi() {
+    WiFi.disconnect(); // may still be trying a saved network, then a scan fails
+    while (true) {
+        const std::vector<WifiNetwork> networks = scanWifiNetworks();
+        drawWifiNetworks(networks);
+        waitForTouchRelease();
+
+        const uint32_t scanned = millis();
+        int selected = -1;
+        int x = 0;
+        int y = 0;
+        while (selected < 0 && millis() - scanned < WIFI_RESCAN_MS) {
+            if (readTouch(x, y)) {
+                if (y >= NAV_TOP && x >= 236) {
+                    break; // RESCAN
+                }
+                const int row = (y - WIFI_LIST_TOP) / WIFI_ROW_HEIGHT;
+                if (y >= WIFI_LIST_TOP && row < static_cast<int>(networks.size())) {
+                    selected = row;
+                }
+            }
+            delay(20);
+        }
+        if (selected < 0) {
+            continue;
+        }
+        waitForTouchRelease();
+
+        const WifiNetwork& network = networks[selected];
+        String password;
+        if (network.security != WIFI_AUTH_OPEN &&
+            network.security != WIFI_AUTH_OWE &&
+            !enterWifiPassword(network.ssid, password)) {
+            continue;
+        }
+        if (!connectToWifi(network.ssid, password)) {
+            showError("Login failed", "Check the password and try again.");
+            delay(3000);
+            continue;
+        }
+
+        const bool savedToNvs = savePasswordToNvs(network.ssid, password);
+        const bool savedToSd = appendPasswordToSdCard(network.ssid, password);
+        if (!savedToNvs || !savedToSd) {
+            showError("Password not saved", !savedToNvs
+                ? "Connected, but the device could not store the password."
+                : "Connected, but wifi-logins.txt could not be written.");
+            delay(3000);
+        }
+        return;
+    }
+}
+
 void failAndWait(const char* title, const String& detail) {
     showError(title, detail);
     while (true) {
@@ -2019,8 +2270,8 @@ void setup() {
     }
 
     drawStatusScreen("Connecting to saved Wi-Fi...");
-    if (!autoLoginToWifi()) {
-        failAndWait("Wi-Fi unavailable", "Check saved Wi-Fi credentials.");
+    if (!autoLoginToWifi(false)) {
+        setUpWifi();
     }
 
     if (sodium_init() < 0) {
@@ -2040,6 +2291,12 @@ void setup() {
     statusMessage = isSafeMode()
         ? "Restarted after a crash: only App Update is listed."
         : "Catalog loaded.";
+    if (isUpdaterMissingOnSd()) {
+        currentFilter = FILTER_NEW;
+        if (!isSafeMode()) {
+            statusMessage = "Get App Update first, then the other apps.";
+        }
+    }
     appUpdateReady = true;
     drawScreen();
 }

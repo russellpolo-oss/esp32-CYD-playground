@@ -505,7 +505,7 @@ void drawLoginPage() {
   tft.print("Password:");
 
   // Keyboard area: y=66 to 240 (height 174)
-  cydKeyboardBegin(tft, ts, kb, 0, 66, 320, 174);
+  cydKeyboardBegin(tft, ts, kb, 0, 66, 320, 174, true);
 }
 
 void drawPasswordMask() {

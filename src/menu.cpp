@@ -18,7 +18,7 @@
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "menu"
-#define CYD_APP_VERSION    "1.0.2"
+#define CYD_APP_VERSION    "1.0.3"
 #define CYD_APP_ICON       "art/unknown.jpg"
 #define CYD_APP_ID "menu"
 // App Update writes this program to the menu partition instead of the SD card
@@ -53,6 +53,21 @@ struct SelectorApp {
     char imagePath[128];
     char sha256[65];
     uint32_t imageSize;
+};
+
+// The USB upload of the menu (scripts/set_factory_boot.py) also installs App Update.
+// It cannot write to NVS without erasing the saved Wi-Fi passwords, so it leaves this
+// record in the last sector of the app partition. Must match the script.
+const char SELECTOR_USB_MAGIC[8] = {'C', 'Y', 'D', 'U', 'S', 'B', '0', '1'};
+const uint32_t SELECTOR_USB_RECORD_BYTES = 4096;
+
+struct SelectorUsbRecord {
+    char magic[8];
+    uint32_t imageSize;
+    char id[32];
+    char name[64];
+    char version[24];
+    char sha256[65];
 };
 
 SelectorApp selectorApps[SELECTOR_MAX_APPS];
@@ -386,6 +401,50 @@ bool selectorVerifyInstalledImage() {
            selectorDigestMatchesHex(digest, selectorInstalledAppSha256);
 }
 
+bool selectorSaveInstalledApplication(const SelectorApp& app);
+
+// Saves an app that was installed over USB as the installed app.
+void selectorImportUsbInstall() {
+    const esp_partition_t* partition = selectorOtaPartition();
+    if (partition == nullptr || partition->size <= SELECTOR_USB_RECORD_BYTES) {
+        return;
+    }
+    const uint32_t offset = partition->size - SELECTOR_USB_RECORD_BYTES;
+    SelectorUsbRecord record;
+    if (esp_partition_read(partition, offset, &record, sizeof(record)) != ESP_OK ||
+        memcmp(record.magic, SELECTOR_USB_MAGIC, sizeof(record.magic)) != 0) {
+        return;
+    }
+    record.id[sizeof(record.id) - 1] = '\0';
+    record.name[sizeof(record.name) - 1] = '\0';
+    record.version[sizeof(record.version) - 1] = '\0';
+    record.sha256[sizeof(record.sha256) - 1] = '\0';
+
+    SelectorApp app = {};
+    uint8_t digest[32];
+    if (record.imageSize <= offset &&
+        selectorCopyField(app.id, sizeof(app.id), record.id) &&
+        selectorCopyField(app.name, sizeof(app.name), record.name) &&
+        selectorCopyField(app.version, sizeof(app.version), record.version) &&
+        selectorCopyField(app.sha256, sizeof(app.sha256), record.sha256) &&
+        selectorHashPartition(partition, record.imageSize, digest) &&
+        selectorDigestMatchesHex(digest, app.sha256)) {
+        app.imageSize = record.imageSize;
+        if (!selectorSaveInstalledApplication(app)) {
+            Serial.println("Could not save the app installed over USB; will retry.");
+            return;
+        }
+        Serial.printf("Installed over USB: %s v%s\n", app.id, app.version);
+    } else {
+        Serial.println("Ignoring a USB install record that does not match the app.");
+    }
+    // Used only once. Otherwise it would replace the record of a later install.
+    if (esp_partition_erase_range(
+            partition, offset, SELECTOR_USB_RECORD_BYTES) != ESP_OK) {
+        Serial.println("Could not erase the USB install record.");
+    }
+}
+
 bool selectorLoadInstalledApplication() {
     selectorInstalledAppValid = false;
     selectorInstalledAppId[0] = '\0';
@@ -494,6 +553,64 @@ bool selectorAppMatchesInstalled(const SelectorApp& app) {
            strcmp(app.id, selectorInstalledAppId) == 0 &&
            app.imageSize == selectorInstalledAppSize &&
            selectorSha256Equal(app.sha256, selectorInstalledAppSha256);
+}
+
+// An app that is in the app partition but not on the SD card can only be launched.
+bool selectorIsOnSdCard(const SelectorApp& app) {
+    return app.manifestPath[0] != '\0';
+}
+
+// Lists the installed app first if it is not on the SD card. A new device with an
+// empty SD card needs this to start App Update.
+void selectorAddInstalledApplication() {
+    if (!selectorInstalledAppValid) {
+        return;
+    }
+    for (uint8_t index = 0; index < selectorAppCount; ++index) {
+        if (selectorAppMatchesInstalled(selectorApps[index])) {
+            return;
+        }
+    }
+    if (selectorAppCount == 0) {
+        selectorSetStatus("No apps on the SD card yet.");
+    } else if (selectorAppCount == SELECTOR_MAX_APPS) {
+        --selectorAppCount;
+    }
+    // Runs before any icon is loaded, so only the apps have to move
+    for (uint8_t index = selectorAppCount; index > 0; --index) {
+        selectorApps[index] = selectorApps[index - 1];
+    }
+    ++selectorAppCount;
+    SelectorApp& app = selectorApps[0];
+    memset(&app, 0, sizeof(app));
+    selectorCopyField(app.id, sizeof(app.id), selectorInstalledAppId);
+    selectorCopyField(app.name, sizeof(app.name), selectorInstalledAppName);
+    selectorCopyField(app.version, sizeof(app.version), selectorInstalledAppVersion);
+    selectorCopyField(app.sha256, sizeof(app.sha256), selectorInstalledAppSha256);
+    app.imageSize = selectorInstalledAppSize;
+    selectorIconMissing[0] = true;
+}
+
+// After another app was written to the app partition, that entry is gone.
+bool selectorRemoveOverwrittenApplication() {
+    if (selectorAppCount == 0 || selectorIsOnSdCard(selectorApps[0]) ||
+        selectorAppMatchesInstalled(selectorApps[0])) {
+        return false;
+    }
+    free(selectorIconCache[0]);
+    --selectorAppCount;
+    for (uint8_t index = 0; index < selectorAppCount; ++index) {
+        selectorApps[index] = selectorApps[index + 1];
+        selectorIconCache[index] = selectorIconCache[index + 1];
+        selectorIconMissing[index] = selectorIconMissing[index + 1];
+    }
+    selectorIconCache[selectorAppCount] = nullptr;
+    selectorIconMissing[selectorAppCount] = false;
+    if (selectorSelectedApp > 0) {
+        --selectorSelectedApp;
+        selectorPage = selectorSelectedApp / SELECTOR_ROWS_PER_PAGE;
+    }
+    return true;
 }
 
 uint32_t selectorReadLe32(const uint8_t* data) {
@@ -871,6 +988,12 @@ void selectorInstallSelectedApplication() {
         return;
     }
 
+    if (!selectorIsOnSdCard(selectorApps[selectorSelectedApp])) {
+        selectorSetStatus("Already installed. Tap LAUNCH.");
+        selectorDrawFooter();
+        return;
+    }
+
     const int selectedIndex = selectorSelectedApp;
     const SelectorApp selectedApp = selectorApps[selectorSelectedApp];
     int previousInstalledIndex = -1;
@@ -1120,6 +1243,9 @@ void selectorInstallSelectedApplication() {
         success, selectedApp, selectedIndex, previousInstalledIndex,
         finalMessage
     );
+    if (selectorRemoveOverwrittenApplication()) {
+        selectorDrawMenu();
+    }
 }
 
 void selectorLaunchSelectedApplication() {
@@ -1227,20 +1353,24 @@ void selectorSetup() {
     selectorDrawFooter();
 
     Serial.println("Initializing selector SD card");
+    selectorImportUsbInstall();
     selectorLoadInstalledApplication();
     selectorDrawInstalledStatus();
     selectorSetStatus("Initializing SD card...");
     selectorDrawFooter();
     if (!selectorSelectSdBus() || !SD.begin(SELECTOR_SD_CS, SPI) ||
         SD.cardType() == CARD_NONE) {
+        selectorAddInstalledApplication();
         selectorSetStatus("SD card unavailable. Check card and contacts.");
         Serial.println("ERROR: SD card initialization failed or no card detected");
         selectorSelectTouchBus();
+        selectorDrawAppList();
         selectorDrawFooter();
         return;
     }
 
     selectorScanManifests();
+    selectorAddInstalledApplication();
     if (!selectorSelectTouchBus()) {
         selectorSetStatus("Could not restore touchscreen SPI bus.");
         Serial.println("ERROR: Could not restore touchscreen SPI bus");
