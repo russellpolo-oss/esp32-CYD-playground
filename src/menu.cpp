@@ -18,7 +18,7 @@
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "menu"
-#define CYD_APP_VERSION    "1.0.1"
+#define CYD_APP_VERSION    "1.0.2"
 #define CYD_APP_ICON       "art/unknown.jpg"
 #define CYD_APP_ID "menu"
 // App Update writes this program to the menu partition instead of the SD card
@@ -1161,6 +1161,8 @@ void selectorLaunchSelectedApplication() {
     selectorSetStatus("Launching application...");
     selectorDrawFooter();
     delay(150);
+    // The display keeps its picture during a restart, so the list would show again
+    tft.fillScreen(ILI9341_BLACK);
     esp_restart();
 }
 

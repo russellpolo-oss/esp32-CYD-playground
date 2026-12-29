@@ -238,6 +238,8 @@ void cydReturnToMenu() {
     }
 
     Serial.println("Returning to factory selector.");
+    // The display keeps its picture during a restart, so it would show again
+    tft.fillScreen(ILI9341_BLACK);
     esp_restart();
 }
 
