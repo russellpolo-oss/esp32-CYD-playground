@@ -15,9 +15,12 @@
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "Paint_ads1115"
-#define CYD_APP_VERSION    "1.0.3"
-#define CYD_APP_ICON       "art/unknown.jpg"
+#define CYD_APP_VERSION    "1.0.4"
+#define CYD_APP_ICON       "art/paint.png"
 #define CYD_APP_ID "paint_ads1115"
+
+// Everything can be done by touch. A joystick and two buttons on an ADS1115 are
+// optional: they move a cursor, draw (fire button) and fill (paint button).
 
 /* ===== ADS1115 CONTROLS ===== */
 #define ADS1115_SDA_PIN 27
@@ -28,6 +31,8 @@
 #define ADS1115_DEADZONE 3000          // offset from center that counts as "centered"
 #define ADS1115_FIRE_THRESHOLD 20000   // A3 above this = fire button
 #define ADS1115_PAINT_THRESHOLD 4000   // A3 below this = shockwave (paint) button
+
+#define ADS1115_TIMEOUT_MS 20          // no reading after this = disconnected
 
 // Screen direction of a higher voltage: 1 = right/down, -1 = left/up.
 #define JOYSTICK_X_DIRECTION -1
@@ -42,6 +47,7 @@
 
 #define MAX_BRUSH_RADIUS 10     // 0 = a single pixel
 #define MESSAGE_TIME_MS 3000
+#define TOUCH_RELEASE_MS 60     // shorter gaps in a touch do not end it
 
 /* ===== COLORS ===== */
 // The canvas stores indexes into this table: background, palette, divider.
@@ -59,6 +65,7 @@ static const uint16_t colors[] = {
 };
 static const uint8_t COLOR_BLACK = 0;
 static const uint8_t COLOR_WHITE = 1;
+static const uint8_t COLOR_BLUE = 4;
 static const uint8_t COLOR_DARKGREY = 9;
 static const uint8_t FIRST_PALETTE_COLOR = 1;
 static const int PALETTE_COUNT = 8;
@@ -66,9 +73,10 @@ static const int PALETTE_COUNT = 8;
 static const int PALETTE_WIDTH = 40;
 static const int PALETTE_BOX_LEFT = 8;
 static const int PALETTE_BOX_WIDTH = 24;
-static const int PALETTE_BOX_HEIGHT = 24;
-static const int PALETTE_BOX_TOP = 12;
-static const int PALETTE_BOX_GAP = 6;
+static const int PALETTE_BOX_HEIGHT = 21;
+static const int PALETTE_BOX_TOP = 30;
+static const int PALETTE_BOX_GAP = 5;
+static const int MENU_BOX = -1; // above the others, switches between colors and commands
 
 // Commands shown in the palette boxes, from the top.
 enum Command {
@@ -77,11 +85,48 @@ enum Command {
     COMMAND_LOAD,
     COMMAND_BRUSH_LARGER,
     COMMAND_BRUSH_SMALLER,
+    COMMAND_FILL,
     COMMAND_COUNT
 };
 static const int BRUSH_PREVIEW_BOX = COMMAND_COUNT; // box below the commands
 
 static const int ICON_SIZE = 16;
+static const uint16_t menuIcon[ICON_SIZE] = { // three lines
+    0b0000000000000000,
+    0b0000000000000000,
+    0b0111111111111110,
+    0b0111111111111110,
+    0b0000000000000000,
+    0b0000000000000000,
+    0b0000000000000000,
+    0b0111111111111110,
+    0b0111111111111110,
+    0b0000000000000000,
+    0b0000000000000000,
+    0b0000000000000000,
+    0b0111111111111110,
+    0b0111111111111110,
+    0b0000000000000000,
+    0b0000000000000000
+};
+static const uint16_t backIcon[ICON_SIZE] = { // arrow, back to the colors
+    0b0000000000000000,
+    0b0000000100000000,
+    0b0000001100000000,
+    0b0000011100000000,
+    0b0000111100000000,
+    0b0001111100000000,
+    0b0011111111111110,
+    0b0111111111111110,
+    0b0111111111111110,
+    0b0011111111111110,
+    0b0001111100000000,
+    0b0000111100000000,
+    0b0000011100000000,
+    0b0000001100000000,
+    0b0000000100000000,
+    0b0000000000000000
+};
 static const uint16_t commandIcons[COMMAND_COUNT][ICON_SIZE] = {
     { // Save: disk
         0b1111111111111100,
@@ -172,6 +217,24 @@ static const uint16_t commandIcons[COMMAND_COUNT][ICON_SIZE] = {
         0b0000000000000000,
         0b0000000000000000,
         0b0000000000000000
+    },
+    { // Fill: tilted bucket with a drop
+        0b0000001000000000,
+        0b0000010100000000,
+        0b0000010110000000,
+        0b0000011101000000,
+        0b0000110000100000,
+        0b0001010000010000,
+        0b0010010000001000,
+        0b0100000000000100,
+        0b1111111111111110,
+        0b0111111111111101,
+        0b0011111111111001,
+        0b0001111111110011,
+        0b0000111111100011,
+        0b0000011111000011,
+        0b0000001110000000,
+        0b0000000100000000
     }
 };
 
@@ -179,7 +242,7 @@ static const uint16_t commandIcons[COMMAND_COUNT][ICON_SIZE] = {
 static uint8_t canvas[SCREEN_HEIGHT][SCREEN_WIDTH];
 
 Adafruit_ADS1115 ads;
-bool adsInitialized = false;
+bool adsInitialized = false; // stays false without an ADS1115: touch only
 int centerX = ADS1115_CENTER;
 int centerY = ADS1115_CENTER;
 
@@ -191,7 +254,11 @@ int framesHeld = 0;
 bool fireDown = false;
 bool paintDown = false;
 bool drawing = false;         // fire was pressed in the drawing area and is still held
-bool cursorVisible = true;    // hidden while drawing by touch
+bool cursorVisible = false;   // shown while the joystick is being used
+bool fillTool = false;        // fill areas instead of drawing with the brush
+bool touchHeld = true;        // ignores a finger that is down at startup
+bool touchOnPicture = false;  // the current touch began in the drawing area
+unsigned long lastTouchTime = 0;
 bool touchDrawing = false;    // the last frame had a touch in the drawing area
 int previousTouchX = 0;
 int previousTouchY = 0;
@@ -267,14 +334,36 @@ int paletteBoxTop(int box) {
     return PALETTE_BOX_TOP + box * (PALETTE_BOX_HEIGHT + PALETTE_BOX_GAP);
 }
 
-// Returns the palette box at a position, or -1.
-int paletteBoxAt(int x, int y) {
-    for (int i = 0; i < PALETTE_COUNT; i++) {
-        const Rect box = {PALETTE_BOX_LEFT, paletteBoxTop(i),
-                          PALETTE_BOX_WIDTH, PALETTE_BOX_HEIGHT};
-        if (box.contains(x, y)) return i;
+// Returns the side bar box nearest to a height, so there is no need to aim well.
+int sideBarBoxAt(int y) {
+    const int pitch = PALETTE_BOX_HEIGHT + PALETTE_BOX_GAP;
+    const int firstTop = PALETTE_BOX_TOP - PALETTE_BOX_GAP / 2;
+    return y < firstTop ? MENU_BOX : min((y - firstTop) / pitch, PALETTE_COUNT - 1);
+}
+
+void drawIcon(int box, const uint16_t *icon, uint8_t color) {
+    const int left = PALETTE_BOX_LEFT + (PALETTE_BOX_WIDTH - ICON_SIZE) / 2;
+    const int top = paletteBoxTop(box) + (PALETTE_BOX_HEIGHT - ICON_SIZE) / 2;
+    for (int y = 0; y < ICON_SIZE; y++) {
+        for (int x = 0; x < ICON_SIZE; x++) {
+            if (icon[y] & (0x8000 >> x)) {
+                fillCanvasRect(left + x, top + y, 1, 1, color);
+            }
+        }
     }
-    return -1;
+}
+
+// Draws a box, with a white frame around it if it is selected.
+void drawBox(int box, uint8_t color, bool selected) {
+    const int boxTop = paletteBoxTop(box);
+    // 2 pixel frame, separated from the box by a black gap
+    fillCanvasRect(PALETTE_BOX_LEFT - 3, boxTop - 3,
+                   PALETTE_BOX_WIDTH + 6, PALETTE_BOX_HEIGHT + 6,
+                   selected ? COLOR_WHITE : COLOR_BLACK);
+    fillCanvasRect(PALETTE_BOX_LEFT - 1, boxTop - 1,
+                   PALETTE_BOX_WIDTH + 2, PALETTE_BOX_HEIGHT + 2, COLOR_BLACK);
+    fillCanvasRect(PALETTE_BOX_LEFT, boxTop,
+                   PALETTE_BOX_WIDTH, PALETTE_BOX_HEIGHT, color);
 }
 
 void drawBrushPreview() {
@@ -285,45 +374,38 @@ void drawBrushPreview() {
                      boxTop + PALETTE_BOX_HEIGHT / 2, brushRadius, 0, penColor);
 }
 
+void drawFillBox() {
+    drawBox(COMMAND_FILL, COLOR_DARKGREY, fillTool);
+    drawIcon(COMMAND_FILL, commandIcons[COMMAND_FILL], COLOR_WHITE);
+}
+
 void drawCommandBoxes() {
     for (int i = 0; i < COMMAND_COUNT; i++) {
-        const int boxTop = paletteBoxTop(i);
-        fillCanvasRect(PALETTE_BOX_LEFT, boxTop,
-                       PALETTE_BOX_WIDTH, PALETTE_BOX_HEIGHT, COLOR_DARKGREY);
-
-        const int iconLeft = PALETTE_BOX_LEFT + (PALETTE_BOX_WIDTH - ICON_SIZE) / 2;
-        const int iconTop = boxTop + (PALETTE_BOX_HEIGHT - ICON_SIZE) / 2;
-        for (int y = 0; y < ICON_SIZE; y++) {
-            for (int x = 0; x < ICON_SIZE; x++) {
-                if (commandIcons[i][y] & (0x8000 >> x)) {
-                    fillCanvasRect(iconLeft + x, iconTop + y, 1, 1, COLOR_WHITE);
-                }
-            }
-        }
+        if (i == COMMAND_FILL) continue; // last, its frame reaches into the gaps
+        drawBox(i, COLOR_DARKGREY, false);
+        drawIcon(i, commandIcons[i], COLOR_WHITE);
     }
+    drawFillBox();
     drawBrushPreview();
 }
 
 void drawColorBoxes() {
+    const int selected = penColor - FIRST_PALETTE_COLOR;
     for (int i = 0; i < PALETTE_COUNT; i++) {
-        const int boxTop = paletteBoxTop(i);
-        const uint8_t color = FIRST_PALETTE_COLOR + i;
-
-        if (color == penColor) {
-            // 2 pixel white frame, separated from the box by a black gap
-            fillCanvasRect(PALETTE_BOX_LEFT - 3, boxTop - 3,
-                           PALETTE_BOX_WIDTH + 6, PALETTE_BOX_HEIGHT + 6, COLOR_WHITE);
-            fillCanvasRect(PALETTE_BOX_LEFT - 1, boxTop - 1,
-                           PALETTE_BOX_WIDTH + 2, PALETTE_BOX_HEIGHT + 2, COLOR_BLACK);
-        }
-        fillCanvasRect(PALETTE_BOX_LEFT, boxTop,
-                       PALETTE_BOX_WIDTH, PALETTE_BOX_HEIGHT, color);
+        if (i != selected) drawBox(i, FIRST_PALETTE_COLOR + i, false);
+    }
+    drawBox(selected, penColor, true); // last, its frame reaches into the gaps
+    if (fillTool) {
+        drawIcon(selected, commandIcons[COMMAND_FILL],
+                 penColor == COLOR_BLUE ? COLOR_WHITE : COLOR_BLACK);
     }
 }
 
 void drawSideBar() {
     fillCanvasRect(0, 0, PALETTE_WIDTH, SCREEN_HEIGHT, COLOR_BLACK);
     fillCanvasRect(PALETTE_WIDTH - 1, 0, 1, SCREEN_HEIGHT, COLOR_DARKGREY);
+    drawBox(MENU_BOX, COLOR_DARKGREY, false);
+    drawIcon(MENU_BOX, showingCommands ? backIcon : menuIcon, COLOR_WHITE);
     if (showingCommands) {
         drawCommandBoxes();
     } else {
@@ -444,16 +526,33 @@ void paintRegion(int startX, int startY, uint8_t newColor) {
 /* ===== END PAINT ===== */
 
 /* ===== INPUT ===== */
+// Reads a channel, or returns fallback if there is no ADS1115. The library's own
+// read function would wait forever if it gets disconnected.
+int readAds(uint8_t channel, int fallback) {
+    if (!adsInitialized) return fallback;
+
+    ads.startADCReading(MUX_BY_CHANNEL[channel], false);
+    const unsigned long start = millis();
+    while (!ads.conversionComplete()) {
+        if (millis() - start > ADS1115_TIMEOUT_MS) {
+            adsInitialized = false;
+            Serial.println("ADS1115 disconnected, using touch only");
+            return fallback;
+        }
+    }
+    return ads.getLastConversionResults();
+}
+
 // Use the resting position as center, unless the stick is being held.
 int calibrateCenter(uint8_t channel) {
-    const int reading = ads.readADC_SingleEnded(channel);
+    const int reading = readAds(channel, ADS1115_CENTER);
     return abs(reading - ADS1115_CENTER) <= ADS1115_CENTER_TOLERANCE
         ? reading : ADS1115_CENTER;
 }
 
 // Returns -1, 0 or 1: which way the joystick is pushed along one axis.
-int readJoystickDirection(uint8_t channel, int center) {
-    const int offset = ads.readADC_SingleEnded(channel) - center;
+int joystickDirection(int reading, int center) {
+    const int offset = reading - center;
     if (offset > ADS1115_DEADZONE) return 1;
     if (offset < -ADS1115_DEADZONE) return -1;
     return 0;
@@ -470,12 +569,24 @@ struct Input {
 
 Input readInput() {
     Input input;
-    input.dx = readJoystickDirection(0, centerX) * JOYSTICK_X_DIRECTION;
-    input.dy = readJoystickDirection(1, centerY) * JOYSTICK_Y_DIRECTION;
+    int xReading = readAds(0, centerX);
+    int yReading = readAds(1, centerY);
+    int buttonReading = readAds(3, ADS1115_CENTER);
+    if (adsInitialized) {
+        // A reading is wrong if the ADS1115 was disconnected in the meantime
+        Wire.beginTransmission(ADS1115_ADDRESS);
+        adsInitialized = Wire.endTransmission() == 0;
+    }
+    if (!adsInitialized) {
+        xReading = centerX;
+        yReading = centerY;
+        buttonReading = ADS1115_CENTER; // no button pressed
+    }
+    input.dx = joystickDirection(xReading, centerX) * JOYSTICK_X_DIRECTION;
+    input.dy = joystickDirection(yReading, centerY) * JOYSTICK_Y_DIRECTION;
     input.moving = input.dx != 0 || input.dy != 0;
     framesHeld = input.moving ? framesHeld + 1 : 0;
 
-    const int buttonReading = ads.readADC_SingleEnded(3);
     const bool paintPressed = buttonReading < ADS1115_PAINT_THRESHOLD;
     input.firePressed = buttonReading > ADS1115_FIRE_THRESHOLD;
     input.fireTapped = input.firePressed && !fireDown;
@@ -483,6 +594,27 @@ Input readInput() {
     fireDown = input.firePressed;
     paintDown = paintPressed;
     return input;
+}
+
+struct Touch {
+    bool down;
+    bool pressed; // the finger was put down in this frame
+    int x;
+    int y;
+};
+
+Touch readTouch() {
+    Touch touch = {false, false, 0, 0};
+    touch.down = readStartupTouch(&touch.x, &touch.y);
+    if (touch.down) {
+        touch.pressed = !touchHeld;
+        touchHeld = true;
+        lastTouchTime = millis();
+        if (touch.pressed) touchOnPicture = false; // until it turns out that it is
+    } else if (touchHeld && millis() - lastTouchTime >= TOUCH_RELEASE_MS) {
+        touchHeld = false;
+    }
+    return touch;
 }
 
 // Number of pixels the cursor moves this frame.
@@ -548,14 +680,16 @@ void showMessage(const char *text) {
     Serial.println(text);
 }
 
-// Lets the user move the cursor and returns the button they press fire on.
+// Returns the button that the user touches, or presses fire on with the cursor.
 // The cursor starts on startButton and afterwards goes back to where it was.
 int waitForButton(const Rect *buttons, int count, int startButton) {
     const int savedX = cursorX;
     const int savedY = cursorY;
+    const bool savedVisible = cursorVisible;
+    cursorVisible = adsInitialized;
     cursorX = buttons[startButton].x + buttons[startButton].width / 2;
     cursorY = buttons[startButton].y + buttons[startButton].height - 6;
-    drawCursor(true);
+    if (cursorVisible) drawCursor(true);
 
     int pressed = -1;
     while (pressed < 0) {
@@ -571,10 +705,17 @@ int waitForButton(const Rect *buttons, int count, int startButton) {
                 if (buttons[i].contains(cursorX, cursorY)) pressed = i;
             }
         }
+        const Touch touch = readTouch();
+        if (touch.pressed) {
+            for (int i = 0; i < count; i++) {
+                if (buttons[i].contains(touch.x, touch.y)) pressed = i;
+            }
+        }
         waitForNextFrame(frameStart);
     }
 
     drawCursor(false);
+    cursorVisible = savedVisible;
     cursorX = savedX;
     cursorY = savedY;
     return pressed;
@@ -951,13 +1092,18 @@ void runCommand(int command) {
             brushRadius = max(brushRadius - 1, 0);
             drawBrushPreview();
             break;
+        case COMMAND_FILL:
+            fillTool = !fillTool;
+            drawFillBox();
+            break;
     }
 }
 
-void pressSideBar() {
-    const int box = paletteBoxAt(cursorX, cursorY);
-    if (box < 0) return;
-    if (showingCommands) {
+void pressSideBar(int y) {
+    const int box = sideBarBoxAt(y);
+    if (box == MENU_BOX) {
+        showCommands(!showingCommands);
+    } else if (showingCommands) {
         runCommand(box);
     } else {
         penColor = FIRST_PALETTE_COLOR + box;
@@ -987,6 +1133,21 @@ void drawTouch(int x, int y) {
     touchDrawing = true;
 }
 
+// A touch keeps the meaning it began with: a finger that slides off the side bar
+// does not draw.
+void handleTouch(const Touch &touch) {
+    if (touch.pressed) {
+        if (touch.x < PALETTE_WIDTH) {
+            pressSideBar(touch.y);
+            return;
+        }
+        touchOnPicture = true;
+        showCommands(false);
+        if (fillTool) paintRegion(touch.x, touch.y, penColor);
+    }
+    if (touchOnPicture && !fillTool) drawTouch(touch.x, touch.y);
+}
+
 void setup() {
     setup_display();
     setup_touch();
@@ -998,59 +1159,52 @@ void setup() {
     tft.fillScreen(ILI9341_BLACK);
     Wire.begin(ADS1115_SDA_PIN, ADS1115_SCL_PIN);
     adsInitialized = ads.begin(ADS1115_ADDRESS, &Wire);
-    if (!adsInitialized) {
-        tft.setTextColor(ILI9341_RED);
-        tft.setTextSize(2);
-        tft.setCursor(16, 96);
-        tft.println("ADS1115 not found");
-        Serial.println("ERROR: ADS1115 not found at I2C address 0x48");
-        return;
+    if (adsInitialized) {
+        ads.setGain(GAIN_ONE);
+        ads.setDataRate(RATE_ADS1115_860SPS); // three reads per frame
+        centerX = calibrateCenter(0);
+        centerY = calibrateCenter(1);
+        Serial.println("ADS1115 controls initialized");
+    } else {
+        Serial.println("No ADS1115, using touch only");
     }
-    ads.setGain(GAIN_ONE);
-    ads.setDataRate(RATE_ADS1115_860SPS); // three reads per frame
-    centerX = calibrateCenter(0);
-    centerY = calibrateCenter(1);
-    Serial.println("ADS1115 controls initialized");
+    cursorVisible = adsInitialized;
 
     initSdCard();
 
     drawSideBar();
-    drawCursor(true);
+    if (cursorVisible) drawCursor(true);
 }
 
 void loop() {
-    if (!adsInitialized) {
-        delay(100);
-        return;
-    }
-
     const unsigned long frameStart = millis();
     const Input input = readInput();
     const bool tapped = input.fireTapped || input.paintTapped;
     if (!input.firePressed) drawing = false;
 
-    int touchX = 0;
-    int touchY = 0;
-    const bool touched = readStartupTouch(&touchX, &touchY);
-    if (!touched) touchDrawing = false;
+    const Touch touch = readTouch();
+    if (!touch.down) touchDrawing = false;
+
+    // Without the joystick the cursor would stay where it is for good.
+    const bool cursorLost = cursorVisible && !adsInitialized;
 
     const bool messageExpired =
-        messageVisible && (tapped || touched || millis() - messageStart >= MESSAGE_TIME_MS);
+        messageVisible && (tapped || touch.pressed || millis() - messageStart >= MESSAGE_TIME_MS);
 
-    if (input.moving || tapped || touched || messageExpired) {
+    if (input.moving || tapped || touch.down || messageExpired || cursorLost) {
         drawCursor(false);
         if (messageExpired) hideOverlay();
 
-        if (touched) {
-            cursorVisible = false;
-            drawTouch(touchX, touchY);
-        }
+        if (touch.down || cursorLost) cursorVisible = false;
+        if (touch.down) handleTouch(touch);
         // Using the joystick or its buttons brings the cursor back.
         if (input.moving || tapped) cursorVisible = true;
 
         if (input.fireTapped) {
             if (cursorX < PALETTE_WIDTH) {
-                pressSideBar();
+                pressSideBar(cursorY);
+            } else if (fillTool) {
+                paintRegion(cursorX, cursorY, penColor);
             } else {
                 drawing = true;
                 drawBrushAt(cursorX, cursorY);
