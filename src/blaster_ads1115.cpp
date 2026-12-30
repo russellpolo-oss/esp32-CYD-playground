@@ -1,13 +1,15 @@
 #include "defaults.h"
 #include "common.cpp"
 #include "common_touch.cpp"
+#include "common_keyboard.h"
 
 #include <Wire.h>
 #include <Adafruit_ADS1X15.h>
+#include <Preferences.h>
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "blaster"
-#define CYD_APP_VERSION    "1.0.5"
+#define CYD_APP_VERSION    "1.0.6"
 #define CYD_APP_ICON       "art/blaster.png"
 #define CYD_APP_ID "blaster_ads1115"
 
@@ -23,9 +25,21 @@
 
 #define MAX_TARGETS 5
 #define MAX_EXPLOSIONS 20
-#define MAX_BULLETS 50
+#define MIN_BULLETS 3
+#define MAX_BULLETS 10
 #define BULLET_SPEED 4
 #define EXPLOSIONSPEED 4
+// A target that was shot is level 1, one destroyed by its debris is level 2 and
+// so on. At this level no new targets appear until all explosions are over.
+#define CHAIN_LIMIT 5
+
+// High scores, kept in non-volatile storage
+#define HIGH_SCORE_COUNT 10
+#define MAX_NAME_LENGTH 12
+#define HIGH_SCORE_NAMESPACE "blaster"
+#define HIGH_SCORE_KEY "scores"
+#define KEY_RELEASE_MS 60           // shorter gaps are the same key press
+#define PLAY_AGAIN_DELAY_MS 1000    // so shooting does not skip the score list
 
 // Targets that shoot back
 #define MAX_ENEMY_BULLETS 20
@@ -280,8 +294,8 @@ struct Target {
 };
 
 Target targets[MAX_TARGETS];
-int current_max_bullets=1; 
-int current_min_bullets=1;
+int current_max_bullets=MIN_BULLETS;
+int current_min_bullets=MIN_BULLETS;
 
 /* ===== bullet STRUCT ===== */
 struct bullet_struct {
@@ -302,9 +316,11 @@ struct Explosion {
   int lowery;
   uint8_t color;
   int size; // of each piece of debris, same as the target
+  int level; // in the chain reaction, 1 = the target was shot
 };
 
 Explosion explosions[MAX_EXPLOSIONS];
+bool spawningPaused = false; // after a long chain reaction, see CHAIN_LIMIT
 
 /* ===== TIMING ===== */
 unsigned long lastSpawn = 0;
@@ -324,7 +340,28 @@ int shipDirectionX = 0; // -1 = left, 0 = stopped, 1 = right
 int shipDirectionY = 0; // -1 = up, 0 = stopped, 1 = down
 int shipX = 0;
 int shipY = SCREEN_HEIGHT / 2;
-bool gameOverDrawn = false;
+
+/* ===== HIGH SCORES ===== */
+struct HighScore {
+  char name[MAX_NAME_LENGTH + 1];
+  uint32_t score;  // 0 = empty place
+  uint32_t seconds;
+};
+
+enum EndScreen {
+  END_NOT_SHOWN,
+  END_ENTER_NAME,
+  END_SCORE_LIST
+};
+
+HighScore highScores[HIGH_SCORE_COUNT];
+EndScreen endScreen = END_NOT_SHOWN;
+int newScorePlace = -1; // place of the last game in the list, -1 = not in it
+bool scoresSaved = true;
+char playerName[MAX_NAME_LENGTH + 1] = ""; // offered again for the next score
+CydKbState keyboard;
+unsigned long lastKeyTouch = 0;
+unsigned long scoreListShownAt = 0;
 
 /*needed to compute diffaculy*/
 unsigned long elapsedSeconds() {
@@ -462,7 +499,7 @@ void spawnEnemyBullet(int x, int y) {
   }
 }
 
-void spawnExplosion(int startx, int starty, uint8_t color, int size) {
+void spawnExplosion(int startx, int starty, uint8_t color, int size, int level) {
   for (int i = 0; i < MAX_EXPLOSIONS; i++) {
     if (!explosions[i].active) {
       explosions[i].active = true;
@@ -471,25 +508,36 @@ void spawnExplosion(int startx, int starty, uint8_t color, int size) {
       explosions[i].lowery = starty;
       explosions[i].color = color;
       explosions[i].size = size;
+      explosions[i].level = level;
       return;
     }
   }
 }
 
-void explodeTarget(Target &target) {
+void explodeTarget(Target &target, int level = 1) {
   target.active = false;
   score++;
-  spawnExplosion(target.x, target.y, target.color, target.size);
+  spawnExplosion(target.x, target.y, target.color, target.size, level);
+  if (level >= CHAIN_LIMIT) spawningPaused = true;
+}
+
+bool explosionsActive() {
+  for (int i = 0; i < MAX_EXPLOSIONS; i++) {
+    if (explosions[i].active) return true;
+  }
+  return false;
 }
 
 void resetGame() {
   score = 0;
   gameOver = false;
-  gameOverDrawn = false;
+  endScreen = END_NOT_SHOWN;
+  spawningPaused = false;
   shipX = 0;
   shipY = SCREEN_HEIGHT / 2;
   bulletActive = false;
-  current_max_bullets=1; 
+  current_max_bullets=MIN_BULLETS;
+  current_min_bullets=MIN_BULLETS;
   shockwaveX =0 ;
   shockwavePoints=0; 
   shockwaveactive=0;
@@ -512,6 +560,184 @@ void resetGame() {
   gameStartTime = millis();
   lastSpawn = millis();
   gameEndSec=0;
+}
+
+
+/* ===== HIGH SCORES ===== */
+void loadHighScores() {
+  memset(highScores, 0, sizeof(highScores));
+  Preferences preferences;
+  if (!preferences.begin(HIGH_SCORE_NAMESPACE, true)) return; // none saved yet
+  if (preferences.getBytesLength(HIGH_SCORE_KEY) == sizeof(highScores)) {
+    preferences.getBytes(HIGH_SCORE_KEY, highScores, sizeof(highScores));
+  }
+  preferences.end();
+  for (int i = 0; i < HIGH_SCORE_COUNT; i++) {
+    highScores[i].name[MAX_NAME_LENGTH] = '\0';
+  }
+}
+
+bool saveHighScores() {
+  Preferences preferences;
+  if (!preferences.begin(HIGH_SCORE_NAMESPACE, false)) return false;
+  bool saved = preferences.putBytes(HIGH_SCORE_KEY, highScores,
+      sizeof(highScores)) == sizeof(highScores);
+  preferences.end();
+  return saved;
+}
+
+// Returns the place a score gets in the list, or -1 if it is too low. With
+// equal scores the older one stays ahead.
+int highScorePlace(int newScore) {
+  if (newScore <= 0) return -1;
+  for (int i = 0; i < HIGH_SCORE_COUNT; i++) {
+    if ((uint32_t)newScore > highScores[i].score) return i;
+  }
+  return -1;
+}
+
+void addHighScore(int place, const char *name, int newScore,
+                  unsigned long seconds) {
+  for (int i = HIGH_SCORE_COUNT - 1; i > place; i--) {
+    highScores[i] = highScores[i - 1];
+  }
+  HighScore entry = {};
+  strncpy(entry.name, name, MAX_NAME_LENGTH);
+  entry.score = newScore;
+  entry.seconds = seconds;
+  highScores[place] = entry;
+}
+
+void drawText(const char *text, int x, int y, int size, uint16_t color) {
+  tft.setTextSize(size);
+  tft.setTextColor(color);
+  tft.setCursor(x, y);
+  tft.print(text);
+}
+
+void drawTextRight(const char *text, int right, int y, int size, uint16_t color) {
+  drawText(text, right - (int)strlen(text) * 6 * size, y, size, color);
+}
+
+void drawTextCentered(const char *text, int y, int size, uint16_t color) {
+  drawText(text, (SCREEN_WIDTH - (int)strlen(text) * 6 * size) / 2, y, size,
+      color);
+}
+
+void showScoreList() {
+  endScreen = END_SCORE_LIST;
+  scoreListShownAt = millis();
+  tft.fillScreen(ILI9341_BLACK);
+  drawTextCentered("GAME OVER", 2, 2, ILI9341_RED);
+
+  char text[48];
+  snprintf(text, sizeof(text), "Your score: %d   Time: %lu seconds", score,
+      gameEndSec);
+  drawTextCentered(text, 22, 1, ILI9341_WHITE);
+  drawText("TOP 10", 34, 38, 1, ILI9341_CYAN);
+  drawTextRight("SCORE", 244, 38, 1, ILI9341_CYAN);
+  drawTextRight("SECONDS", 316, 38, 1, ILI9341_CYAN);
+
+  for (int i = 0; i < HIGH_SCORE_COUNT; i++) {
+    const HighScore &entry = highScores[i];
+    int y = 50 + i * 17;
+    uint16_t color = i == newScorePlace ? ILI9341_YELLOW : ILI9341_WHITE;
+    snprintf(text, sizeof(text), "%d", i + 1);
+    drawTextRight(text, 26, y, 2, color);
+    if (entry.score == 0) {
+      drawText("-", 34, y, 2, ILI9341_DARKGREY);
+      continue;
+    }
+    drawText(entry.name, 34, y, 2, color);
+    snprintf(text, sizeof(text), "%lu", (unsigned long)entry.score);
+    drawTextRight(text, 244, y, 2, color);
+    snprintf(text, sizeof(text), "%lu", (unsigned long)entry.seconds);
+    drawTextRight(text, 316, y, 2, color);
+  }
+  if (scoresSaved) {
+    drawTextCentered("Press fire to play again", 227, 1, ILI9341_WHITE);
+  } else {
+    drawTextCentered("Score could not be saved. Press fire to play again",
+        227, 1, ILI9341_RED);
+  }
+}
+
+// Shows the message, if there is one, in place of the name.
+void drawNameBox(const char *message) {
+  tft.fillRect(8, 36, 304, 26, ILI9341_BLACK);
+  tft.drawRect(8, 36, 304, 26, ILI9341_WHITE);
+  drawText("Name:", 14, 45, 1, ILI9341_YELLOW);
+  if (message != nullptr) {
+    drawText(message, 54, 45, 1, ILI9341_RED);
+  } else {
+    drawText(cydKeyboardBuffer, 54, 41, 2, ILI9341_WHITE);
+  }
+}
+
+void showNameEntry() {
+  endScreen = END_ENTER_NAME;
+  tft.fillScreen(ILI9341_BLACK);
+  char text[48];
+  snprintf(text, sizeof(text), "TOP 10! PLACE %d", newScorePlace + 1);
+  drawTextCentered(text, 4, 2, ILI9341_YELLOW);
+  snprintf(text, sizeof(text), "Score: %d   Time: %lu seconds", score,
+      gameEndSec);
+  drawTextCentered(text, 24, 1, ILI9341_WHITE);
+  cydKeyboardBegin(tft, ts, keyboard, 0, 66, 320, 174);
+  strcpy(cydKeyboardBuffer, playerName);
+  drawNameBox(nullptr);
+  // A finger that is on the screen already must not press a key
+  keyboard.wasTouched = true;
+  lastKeyTouch = millis();
+}
+
+void updateNameEntry() {
+  if (ts.touched()) lastKeyTouch = millis();
+  size_t oldLength = strlen(cydKeyboardBuffer);
+  bool okPressed = cydKeyboardUpdate(tft, ts, keyboard) == 1;
+  // Contact bounce: only a longer gap is a new key press
+  if (!keyboard.wasTouched && millis() - lastKeyTouch < KEY_RELEASE_MS) {
+    keyboard.wasTouched = true;
+  }
+
+  if (okPressed) {
+    const char *name = cydKeyboardBuffer;
+    while (*name == ' ') name++;
+    if (*name == '\0') {
+      cydKeyboardBuffer[0] = '\0';
+      drawNameBox("Type your name first");
+      return;
+    }
+    snprintf(playerName, sizeof(playerName), "%s", name);
+    addHighScore(newScorePlace, playerName, score, gameEndSec);
+    scoresSaved = saveHighScores();
+    if (!scoresSaved) Serial.println("ERROR: high scores not saved");
+    showScoreList();
+    return;
+  }
+  if (strlen(cydKeyboardBuffer) != oldLength) {
+    cydKeyboardBuffer[MAX_NAME_LENGTH] = '\0';
+    drawNameBox(nullptr);
+  }
+}
+
+// Shows the end of the game: first the name entry for a score in the top 10,
+// then the list.
+void updateGameOver() {
+  if (endScreen == END_NOT_SHOWN) {
+    gameEndSec = elapsedSeconds();
+    soundCrash();
+    scoresSaved = true;
+    newScorePlace = highScorePlace(score);
+    if (newScorePlace >= 0) {
+      showNameEntry();
+    } else {
+      showScoreList();
+    }
+  } else if (endScreen == END_SCORE_LIST && fireTapped &&
+      millis() - scoreListShownAt >= PLAY_AGAIN_DELAY_MS) {
+    resetGame();
+  }
 }
 
 
@@ -542,6 +768,7 @@ void setup() {
   ads.setDataRate(RATE_ADS1115_250SPS);
   Serial.println("ADS1115 controls initialized");
 
+  loadHighScores();
   tft.fillScreen(ILI9341_BLACK);
   resetGame();
 }
@@ -653,32 +880,7 @@ void presentGameFrame() {
 void blaster_game()
 {
   if (gameOver) {
-    if (gameEndSec == 0) {
-      gameEndSec = elapsedSeconds();
-      soundCrash();
-    }
-
-    if (!gameOverDrawn) {
-      tft.fillScreen(ILI9341_BLACK);
-      tft.setTextColor(ILI9341_WHITE);
-      tft.setTextSize(3);
-      tft.setCursor(55, 55);
-      tft.println("GAME OVER");
-      tft.setTextSize(2);
-      tft.setCursor(80, 110);
-      tft.print("Score: ");
-      tft.println(score);
-      tft.setCursor(80, 140);
-      tft.print("Time: ");
-      tft.println(gameEndSec);
-      tft.setCursor(40, 195);
-      tft.println("Press fire to play again");
-      gameOverDrawn = true;
-    }
-
-    if (fireTapped) {
-      resetGame();
-    }
+    updateGameOver();
     return;
   }
 
@@ -740,7 +942,7 @@ void blaster_game()
   }
 
   /* ===== SPAWN TARGETS ===== */
-  if (millis() - lastSpawn > spawnDelay()) {
+  if (!spawningPaused && millis() - lastSpawn > spawnDelay()) {
     spawnTarget();
     lastSpawn = millis();
   }
@@ -809,10 +1011,14 @@ void blaster_game()
                        targets[i].x, targets[i].y, targets[i].size) ||
           rectsOverlap(debris.x, debris.lowery, debris.size,
                        targets[i].x, targets[i].y, targets[i].size)) {
-        explodeTarget(targets[i]);
+        explodeTarget(targets[i], debris.level + 1);
         hitSound();
       }
     }
+  }
+  if (spawningPaused && !explosionsActive()) {
+    spawningPaused = false;
+    lastSpawn = millis();
   }
 
   for (int i = 0; i < MAX_TARGETS; i++) {
@@ -866,7 +1072,7 @@ void blaster_game()
                        min(POINTS_FOR_SHOCKWAVE, shockwavePoints), 8, FRAME_WHITE);
   }
 
-  if ((elapsedSeconds()/60)>current_min_bullets){current_min_bullets=elapsedSeconds()/60;};
+  if ((elapsedSeconds()/60)>current_min_bullets){current_min_bullets=min((int)(elapsedSeconds()/60),MAX_BULLETS);};
 
   drawScaledBitmap(gameFrame, shipX, shipY, shipBitmap, 5, 5, FRAME_WHITE);
 
@@ -923,6 +1129,11 @@ void loop() {
   looptimer=millis(); // record start of loop time
   if (!adsInitialized) {
     delay(100);
+    return;
+  }
+  if (endScreen == END_ENTER_NAME) {
+    updateNameEntry();
+    delay(10);
     return;
   }
   updateControls();
