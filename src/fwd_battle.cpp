@@ -24,7 +24,7 @@
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "Fighter Wizard Thief"
-#define CYD_APP_VERSION    "1.0.5"
+#define CYD_APP_VERSION    "1.0.6"
 #define CYD_APP_ICON       "art/fwd_fighter.png"
 #define CYD_APP_ID "fwd_battle"
 // SD card folder that cyd-package.py uploads with the app
@@ -246,6 +246,7 @@ struct GameState {
     uint8_t monsterPoisonDamage;
     uint8_t monsterPoisonTurns;
     char turnNote[48];            // extra line for this turn's message
+    bool turnIsAttack;            // show the attack animation for this turn
 };
 
 GameState game = {};
@@ -736,10 +737,11 @@ uint32_t randomBelow(uint32_t upperExclusive) {
 // Images: GIF and PNG files in IMAGE_DIRECTORY on the SD card. An image is
 // never scaled, so it has to fit in an IMAGE_SIZE x IMAGE_SIZE box.
 //
-//   rat.png       the still image, used whenever the rat does not move
-//   rat.gif       attacks and waiting, can be played as a loop
-//   rat_dies.gif  the rat is defeated
-//   rat_wins.gif  the rat wins
+//   rat.png         the still image, used whenever the rat does not move
+//   rat.gif         waiting, can be played as a loop
+//   rat_attack.gif  the rat attacks; optional, without it rat.gif is used
+//   rat_dies.gif    the rat is defeated
+//   rat_wins.gif    the rat wins
 //
 // A number at the end (rat_dies2.gif) adds another version, and one of the
 // versions is picked at random. They all share the one still image. A space in
@@ -750,9 +752,10 @@ uint32_t randomBelow(uint32_t upperExclusive) {
 // BACKGROUND_HEIGHT and start at the top of the screen.
 // ---------------------------------------------------------------------------
 
-enum class Action : uint8_t { Default, Dies, Wins };
-const uint8_t ACTION_COUNT = 3;
-const char *const ACTION_SUFFIXES[ACTION_COUNT] = {"", "_dies", "_wins"};
+enum class Action : uint8_t { Default, Dies, Wins, Attack };
+const uint8_t ACTION_COUNT = 4;
+const char *const ACTION_SUFFIXES[ACTION_COUNT] = {
+    "", "_dies", "_wins", "_attack"};
 
 struct ImageFile {
     std::string name;  // empty if there is no usable file
@@ -1257,6 +1260,18 @@ void stopAnimation() {
     playback.active = false;
 }
 
+// The attack animation if there is one that works, otherwise the default one.
+Action attackAction(uint8_t actor) {
+    for (const ImageVersion &version :
+        actors[actor].versions[static_cast<uint8_t>(Action::Attack)]) {
+        if (!version.gif.name.empty() &&
+            version.gifFailures < MAX_GIF_FAILURES) {
+            return Action::Attack;
+        }
+    }
+    return Action::Default;
+}
+
 // Picks one of the versions that have a working GIF, or the first one.
 uint8_t chooseVersion(uint8_t actor, Action action) {
     const std::vector<ImageVersion> &versions =
@@ -1556,7 +1571,9 @@ void checkExpectedImages() {
                 ACTION_SUFFIXES[action];
             std::vector<ImageVersion> &versions =
                 actors[index].versions[action];
-            if (versions.empty() || versions[0].number != 0) {
+            bool optional = static_cast<Action>(action) == Action::Attack;
+            if (!optional &&
+                (versions.empty() || versions[0].number != 0)) {
                 missing.push_back("Missing: " + base + ".gif");
                 if (action == 0) {
                     missing.push_back("Missing: " + base + ".png");
@@ -1871,12 +1888,15 @@ void drawCombatImages() {
             break;
         case CombatStep::PlayerTurn:
             drawStill(monster, Action::Default, 0, MONSTER_IMAGE);
-            playAnimation(game.playerIndex, Action::Default, PLAYER_IMAGE,
-                false);
+            playAnimation(game.playerIndex, game.turnIsAttack
+                ? attackAction(game.playerIndex) : Action::Default,
+                PLAYER_IMAGE, false);
             break;
         case CombatStep::MonsterTurn:
             drawStill(game.playerIndex, Action::Default, 0, PLAYER_IMAGE);
-            playAnimation(monster, Action::Default, MONSTER_IMAGE, false);
+            playAnimation(monster, game.turnIsAttack
+                ? attackAction(monster) : Action::Default,
+                MONSTER_IMAGE, false);
             break;
         case CombatStep::MonsterDies:
             drawStill(game.playerIndex, Action::Default, 0, PLAYER_IMAGE);
@@ -2140,6 +2160,7 @@ void collectRewards() {
 // poison finished the monster, in which case the action does not happen.
 bool startPlayerTurn() {
     game.turnNote[0] = '\0';
+    game.turnIsAttack = false;
     game.turnBoost = 0;
     if (game.boostTurns > 0) {
         --game.boostTurns;
@@ -2175,6 +2196,7 @@ void performPlayerAttack() {
     if (startPlayerTurn()) {
         return;
     }
+    game.turnIsAttack = true;
     char message[MESSAGE_BUFFER_SIZE];
     if (playerAttackHits()) {
         uint8_t damage = std::min(255, rollPlayerDamage() + bonusDamage());
@@ -2205,6 +2227,7 @@ void castSpell(uint8_t index) {
             static_cast<unsigned>(spell.boostDamage),
             static_cast<unsigned>(spell.effectTurns));
     } else {
+        game.turnIsAttack = true;
         // The first turn's damage is now, unless older poison just did it
         if (game.turnNote[0] == '\0') {
             game.monsterHp = applyDamage(game.monsterHp, spell.poisonDamage);
@@ -2295,6 +2318,7 @@ void performMonsterCounterattack() {
             "\nPoison hurts %s for %u HP", game.playerName,
             static_cast<unsigned>(poisonDamage));
     }
+    game.turnIsAttack = true;
     startCombatStep(CombatStep::MonsterTurn, message);
 }
 
