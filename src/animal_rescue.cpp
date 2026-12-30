@@ -35,7 +35,7 @@
 
 // CYD Application Package Information
 #define CYD_APP_NAME       "Animal Rescue"
-#define CYD_APP_VERSION    "1.0.4"
+#define CYD_APP_VERSION    "1.0.5"
 #define CYD_APP_ICON       "art/puppy.png"
 #define CYD_APP_ID         "animal_rescue"
 // SD card folder that cyd-package.py uploads with the app
@@ -197,7 +197,7 @@ struct Stat {
 Stat stats[STAT_COUNT] = {
     {"Health", ILI9341_GREEN, 100, -1},
     {"Happiness", ILI9341_YELLOW, 80, -1},
-    {"Hunger", ILI9341_ORANGE, 20, -1}
+    {"Food", ILI9341_ORANGE, 20, -1}
 };
 
 char animalName[MAX_NAME_LENGTH + 1] = "";
@@ -763,6 +763,13 @@ void drawActionButtons() {
     buttonsShownEnabled = enabled;
 }
 
+// The value the player sees. For all statistics a high number is good, so hunger
+// is shown the other way around, as "Food": 100 = not hungry at all, 0 = starving. The game
+// and the saved game still count hunger up.
+int displayedValue(int id, int value) {
+    return id == STAT_HUNGER ? 100 - value : value;
+}
+
 // Draws the statistics that changed since they were last drawn.
 void drawStatistics() {
     for (int i = 0; i < STAT_COUNT; ++i) {
@@ -770,6 +777,7 @@ void drawStatistics() {
         if (stat.shown == stat.value) {
             continue;
         }
+        const int displayed = displayedValue(i, stat.value);
         const int top = STATS_TOP + i * STATS_SPACING;
         tft.setTextSize(1);
         tft.setTextColor(stat.color);
@@ -780,10 +788,10 @@ void drawStatistics() {
         tft.setTextSize(2);
         tft.setTextColor(ILI9341_WHITE);
         tft.setCursor(STATS_X, top + 12);
-        tft.print(stat.value);
+        tft.print(displayed);
 
         const int inner = STATS_WIDTH - 4;
-        const int filled = inner * stat.value / 100;
+        const int filled = inner * displayed / 100;
         tft.drawRect(STATS_X, top + 32, STATS_WIDTH, 16, ILI9341_WHITE);
         tft.fillRect(STATS_X + 2, top + 34, filled, 12, stat.color);
         tft.fillRect(STATS_X + 2 + filled, top + 34, inner - filled, 12,
@@ -1748,9 +1756,10 @@ bool askContinue() {
     char text[48];
     snprintf(text, sizeof(text), "%s is waiting!", lastSave.name);
     drawTextCentered(text, 24, 2, ILI9341_YELLOW);
-    snprintf(text, sizeof(text), "Health %d   Happiness %d   Hunger %d",
+    snprintf(text, sizeof(text), "Health %d   Happiness %d   Food %d",
         lastSave.stats[STAT_HEALTH], lastSave.stats[STAT_HAPPINESS],
-        lastSave.stats[STAT_HUNGER]);
+        displayedValue(STAT_HUNGER,
+            min<int>(lastSave.stats[STAT_HUNGER], 100)));
     drawTextCentered(text, 50, 1, ILI9341_WHITE);
     drawWideButton(CONTINUE_BUTTON, "CONTINUE", ILI9341_DARKGREEN);
     drawWideButton(NEW_GAME_BUTTON, "NEW GAME", ILI9341_NAVY);
