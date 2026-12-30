@@ -5,7 +5,8 @@ CREATE DATABASE cyd_repository
 CREATE USER 'cyd_repo_user'@'localhost'
     IDENTIFIED BY 'REPLACE_WITH_A_LONG_DATABASE_PASSWORD';
 
-GRANT SELECT, INSERT, UPDATE, DELETE
+-- CREATE lets index.php add the tables for devices when they are first needed
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE
     ON cyd_repository.*
     TO 'cyd_repo_user'@'localhost';
 

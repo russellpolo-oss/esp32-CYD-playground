@@ -15,6 +15,7 @@ declare(strict_types=1);
  *   GET  /index.php?action=download&artifact_id=456
  *   POST /index.php?action=stored    Which files are already stored, and the upload limits
  *   POST /index.php?action=upload    Multipart upload API
+ *   POST /index.php?action=sync      Backup and sharing of the data on a device
  *
  * Upload multipart fields:
  *   manifest             JSON manifest text
@@ -485,6 +486,331 @@ function appData(PDO $pdo, string $appKey, ?int $limit = null): ?array {
     return ['app' => $app, 'releases' => $releases];
 }
 
+/*
+ * Backup and sharing of the data that games keep on a device (POST action=sync).
+ *
+ * App Update sends its Wi-Fi passwords and game data as JSON, with Base64 for everything
+ * that can hold any byte. New values are added to cyd_device_data and nothing is ever
+ * changed or deleted there, so the table is a log as well. A value that is stored already
+ * is not stored again.
+ *
+ * The family code is not a secret: it is in the public source code. Only devices that were
+ * approved with devices.php can store and get data. The MAC address of a device can be
+ * copied, so a device also sends a random key that it made itself. Approval is for both.
+ */
+const DEFAULT_FAMILY_CODES = ['polo'];
+const SYNC_MAX_BYTES = 65536;
+const SYNC_MAX_RECORDS = 64;      // Wi-Fi networks, and game records, in one request
+const SYNC_MAX_VALUE_BYTES = 4000;
+const SYNC_MAX_WIFI = 20;         // networks sent to a device
+const MAX_UNTRUSTED_DEVICES = 200; // for each family, so that nobody can fill the table
+
+/*
+ * A list of high scores is the record "scores" of a game: up to 10 entries of 24 bytes,
+ * char name[13], 3 unused bytes, uint32 score, uint32 seconds (see blaster_ads1115.cpp).
+ * Each entry gets its own row, with data_type "score".
+ */
+const SCORES_KEY = 'scores';
+const SCORE_ENTRY_BYTES = 24;
+const SCORE_COUNT = 10;
+
+function createSyncTables(PDO $pdo): void {
+    try {
+        $pdo->query('SELECT 1 FROM cyd_devices LIMIT 1');
+        $pdo->query('SELECT 1 FROM cyd_device_data LIMIT 1');
+        return;
+    } catch (PDOException $e) {
+        // They do not exist yet
+    }
+    try {
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS cyd_devices (
+                id              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                family_code     VARCHAR(32) NOT NULL,
+                device_id       CHAR(12) NOT NULL,
+                key_sha256      CHAR(64) NOT NULL,
+                trusted         TINYINT NOT NULL DEFAULT 0,
+                first_seen      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                last_seen       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                UNIQUE KEY uq_cyd_devices (family_code, device_id, key_sha256)
+            ) ENGINE=InnoDB
+        ");
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS cyd_device_data (
+                id              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                family_code     VARCHAR(32) NOT NULL,
+                device_id       CHAR(12) NOT NULL,
+                namespace       VARCHAR(15) NOT NULL,
+                data_key        VARBINARY(32) NOT NULL,
+                data_type       VARCHAR(8) NOT NULL,
+                data_value      VARBINARY(4000) NOT NULL,
+                verified        TINYINT NOT NULL DEFAULT 0,
+                created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                KEY ix_cyd_device_data_family (family_code, data_type, namespace),
+                KEY ix_cyd_device_data_device (family_code, device_id)
+            ) ENGINE=InnoDB
+        ");
+    } catch (PDOException $e) {
+        error_log('CYD sync cannot create its tables: ' . $e->getMessage());
+        fail('Could not create the tables for devices. See README.md, section 7.', 500);
+    }
+}
+
+// Remembers that the device was here. Returns whether it is approved.
+function isTrustedDevice(PDO $pdo, string $family, string $device, string $key): bool {
+    $hash = hash('sha256', $key);
+    $stmt = $pdo->prepare(
+        'SELECT id, trusted FROM cyd_devices
+         WHERE family_code = ? AND device_id = ? AND key_sha256 = ?'
+    );
+    $stmt->execute([$family, $device, $hash]);
+    $row = $stmt->fetch();
+    if ($row) {
+        $stmt = $pdo->prepare(
+            'UPDATE cyd_devices SET last_seen = CURRENT_TIMESTAMP WHERE id = ?'
+        );
+        $stmt->execute([$row['id']]);
+        return (int)$row['trusted'] === 1;
+    }
+    $stmt = $pdo->prepare(
+        'SELECT COUNT(*) FROM cyd_devices WHERE family_code = ? AND trusted = 0'
+    );
+    $stmt->execute([$family]);
+    if ((int)$stmt->fetchColumn() >= MAX_UNTRUSTED_DEVICES) {
+        fail('Too many devices are waiting for approval.', 429);
+    }
+    $stmt = $pdo->prepare(
+        'INSERT INTO cyd_devices (family_code, device_id, key_sha256) VALUES (?, ?, ?)'
+    );
+    $stmt->execute([$family, $device, $hash]);
+    return false;
+}
+
+// Decodes a Base64 field of a request.
+function syncBytes(mixed $record, string $field, int $minimum, int $maximum): string {
+    $text = is_array($record) ? ($record[$field] ?? null) : null;
+    $bytes = is_string($text) ? base64_decode($text, true) : false;
+    if ($bytes === false || strlen($bytes) < $minimum || strlen($bytes) > $maximum) {
+        fail("Invalid '$field'.");
+    }
+    return $bytes;
+}
+
+// Returns the entries of a list of high scores, or null if it is something else.
+function splitScores(string $list): ?array {
+    $length = strlen($list);
+    if ($length === 0 || $length % SCORE_ENTRY_BYTES !== 0 ||
+        $length > SCORE_COUNT * SCORE_ENTRY_BYTES) {
+        return null;
+    }
+    $entries = [];
+    foreach (str_split($list, SCORE_ENTRY_BYTES) as $entry) {
+        $name = strstr(substr($entry, 0, 13), "\0", true);
+        if ($name === false) return null; // the name must end with a zero
+        if (unpack('V', $entry, 16)[1] === 0) continue; // empty place
+        // Bytes that are not used must not make a difference
+        $entries[] = str_pad($name, 16, "\0") . substr($entry, 16);
+    }
+    return $entries;
+}
+
+function insertDeviceData(PDO $pdo, string $family, string $device, string $namespace,
+    string $key, string $type, string $value, bool $verified = false): void {
+    $stmt = $pdo->prepare(
+        'INSERT INTO cyd_device_data
+         (family_code, device_id, namespace, data_key, data_type, data_value, verified)
+         VALUES (?, ?, ?, ?, ?, ?, ?)'
+    );
+    $stmt->execute([$family, $device, $namespace, $key, $type, $value, (int)$verified]);
+}
+
+// Every row of one type in the family, oldest first.
+function familyRows(PDO $pdo, string $family, string $type): array {
+    $stmt = $pdo->prepare(
+        'SELECT namespace, data_key, data_value, verified FROM cyd_device_data
+         WHERE family_code = ? AND data_type = ? ORDER BY id'
+    );
+    $stmt->execute([$family, $type]);
+    return $stmt->fetchAll();
+}
+
+// The password to use for each network: the latest one a device has connected with, or
+// else the latest one. An old password on a device that comes back later does not win.
+function currentPasswords(array $rows): array {
+    $current = [];
+    foreach ($rows as $row) {
+        $ssid = 'w' . $row['data_key']; // PHP would turn a name like "123" into a number
+        if ((int)$row['verified'] >= ($current[$ssid]['verified'] ?? 0)) {
+            unset($current[$ssid]);     // keeps the latest ones at the end
+            $current[$ssid] = [
+                'password' => $row['data_value'],
+                'verified' => (int)$row['verified'],
+            ];
+        }
+    }
+    return $current;
+}
+
+function syncDevice(PDO $pdo, array $config): never {
+    $body = (string)file_get_contents('php://input', false, null, 0, SYNC_MAX_BYTES + 1);
+    if (strlen($body) > SYNC_MAX_BYTES) fail('Request is too large.', 413);
+    $request = json_decode($body, true, 8);
+    if (!is_array($request)) fail('Expected a JSON object.');
+
+    $family = $request['family'] ?? null;
+    if (!is_string($family) ||
+        !in_array($family, $config['family_codes'] ?? DEFAULT_FAMILY_CODES, true)) {
+        fail('Unknown family.', 403);
+    }
+    $device = $request['device'] ?? null;
+    if (!is_string($device) || !preg_match('/^[0-9A-F]{12}$/D', $device)) {
+        fail('Invalid device.');
+    }
+    $key = syncBytes($request, 'key', 16, 64);
+
+    createSyncTables($pdo);
+    $trusted = isTrustedDevice($pdo, $family, $device, $key);
+    // A device sends no data before it knows that it is approved
+    if (!$trusted || ($request['hello'] ?? false) === true) {
+        jsonResponse(['ok' => true, 'trusted' => $trusted], 200, true);
+    }
+    $connected = syncBytes($request, 'ssid', 0, 32);
+
+    $networks = $request['wifi'] ?? null;
+    $records = $request['data'] ?? null;
+    if (!is_array($networks) || count($networks) > SYNC_MAX_RECORDS ||
+        !is_array($records) || count($records) > SYNC_MAX_RECORDS) {
+        fail('Invalid number of records.');
+    }
+    $wifi = [];
+    foreach ($networks as $network) {
+        $wifi[] = [syncBytes($network, 'ssid', 1, 32), syncBytes($network, 'password', 0, 64)];
+    }
+    $data = [];
+    foreach ($records as $record) {
+        $namespace = is_array($record) ? ($record['namespace'] ?? null) : null;
+        $key = is_array($record) ? ($record['key'] ?? null) : null;
+        $type = is_array($record) ? ($record['type'] ?? null) : null;
+        foreach ([$namespace, $key] as $name) {
+            if (!is_string($name) || !preg_match('/^[\x20-\x7E]{1,15}$/D', $name)) {
+                fail('Invalid namespace or key.');
+            }
+        }
+        if (!is_string($type) || !preg_match('/^(blob|str|[iu](8|16|32|64))$/D', $type)) {
+            fail('Invalid type.');
+        }
+        $data[] = [$namespace, $key, $type,
+            syncBytes($record, 'value', 0, SYNC_MAX_VALUE_BYTES)];
+    }
+
+    $known = familyRows($pdo, $family, 'wifi');
+    $pairs = [];
+    foreach ($known as $row) {
+        $pairs[$row['data_key'] . "\0" . $row['data_value']] = true;
+    }
+    $saved = 0;
+    $pdo->beginTransaction();
+    try {
+        $current = currentPasswords($known);
+        foreach ($wifi as [$ssid, $password]) {
+            // The device is using this one, so it is right. It can be an earlier one
+            // that is in use again.
+            $verified = $ssid === $connected;
+            $now = $current['w' . $ssid] ?? null;
+            $isNew = $verified
+                ? $now === null || $now['password'] !== $password || !$now['verified']
+                : !isset($pairs["$ssid\0$password"]);
+            if (!$isNew) continue;
+            insertDeviceData($pdo, $family, $device, 'wifi_creds', $ssid, 'wifi',
+                $password, $verified);
+            $pairs["$ssid\0$password"] = true;
+            $saved++;
+        }
+
+        $scores = [];
+        foreach (familyRows($pdo, $family, 'score') as $row) {
+            $scores[$row['namespace']][] = $row['data_value'];
+        }
+        $latest = $pdo->prepare(
+            "SELECT data_type, data_value FROM cyd_device_data
+             WHERE family_code = ? AND device_id = ? AND namespace = ? AND data_key = ?
+               AND data_type NOT IN ('wifi', 'score') ORDER BY id DESC LIMIT 1"
+        );
+        foreach ($data as [$namespace, $key, $type, $value]) {
+            $entries = $key === SCORES_KEY && $type === 'blob' ? splitScores($value) : null;
+            if ($entries !== null) {
+                foreach ($entries as $entry) {
+                    // The same score comes back from every device that received it
+                    if (in_array($entry, $scores[$namespace] ?? [], true)) continue;
+                    insertDeviceData($pdo, $family, $device, $namespace, $key, 'score', $entry);
+                    $scores[$namespace][] = $entry;
+                    $saved++;
+                }
+                continue;
+            }
+            $latest->execute([$family, $device, $namespace, $key]);
+            $row = $latest->fetch();
+            $latest->closeCursor();
+            if ($row && $row['data_type'] === $type && $row['data_value'] === $value) continue;
+            insertDeviceData($pdo, $family, $device, $namespace, $key, $type, $value);
+            $saved++;
+        }
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        error_log('CYD sync database error: ' . $e->getMessage());
+        fail('Database error while saving device data.', 500);
+    }
+
+    $response = ['ok' => true, 'trusted' => true, 'saved' => $saved, 'wifi' => [],
+        'scores' => [], 'backup' => []];
+    $passwords = array_slice(
+        currentPasswords(familyRows($pdo, $family, 'wifi')), -SYNC_MAX_WIFI, null, true
+    );
+    foreach (array_reverse($passwords, true) as $ssid => $network) {
+        $response['wifi'][] = [
+            'ssid' => base64_encode(substr($ssid, 1)),
+            'password' => base64_encode($network['password']),
+        ];
+    }
+    foreach ($scores as $namespace => $entries) {
+        // The sort keeps the older one of two equal scores first
+        usort($entries, fn(string $a, string $b): int =>
+            unpack('V', $b, 16)[1] <=> unpack('V', $a, 16)[1]);
+        $best = implode('', array_slice($entries, 0, SCORE_COUNT));
+        $response['scores'][] = [
+            'namespace' => (string)$namespace,
+            'key' => SCORES_KEY,
+            'type' => 'blob',
+            'value' => base64_encode(
+                str_pad($best, SCORE_COUNT * SCORE_ENTRY_BYTES, "\0")
+            ),
+        ];
+    }
+    // What this device itself had, so that it can restore what it has lost
+    $stmt = $pdo->prepare(
+        "SELECT d.namespace, d.data_key, d.data_type, d.data_value, d.created_at
+         FROM cyd_device_data d JOIN (
+             SELECT MAX(id) AS id FROM cyd_device_data
+             WHERE family_code = ? AND device_id = ? AND data_type NOT IN ('wifi', 'score')
+             GROUP BY namespace, data_key
+         ) newest ON newest.id = d.id ORDER BY d.id DESC LIMIT " . SYNC_MAX_RECORDS
+    );
+    $stmt->execute([$family, $device]);
+    foreach ($stmt->fetchAll() as $row) {
+        $response['backup'][] = [
+            'namespace' => $row['namespace'],
+            'key' => $row['data_key'],
+            'type' => $row['data_type'],
+            'value' => base64_encode($row['data_value']),
+            'date' => substr($row['created_at'], 0, 10),
+        ];
+    }
+    jsonResponse($response, 200, true);
+}
+
 try {
     $pdo = db($config);
 } catch (Throwable $e) {
@@ -502,6 +828,11 @@ if ($action === 'upload') {
 if ($action === 'stored') {
     if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('POST required.', 405);
     storedArtifacts($pdo);
+}
+
+if ($action === 'sync') {
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('POST required.', 405);
+    syncDevice($pdo, $config);
 }
 
 if ($action === 'catalog') {

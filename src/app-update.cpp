@@ -21,8 +21,11 @@
 #include <ctype.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
+#include <esp_random.h>
 #include <esp_system.h>
 #include <map>
+#include <nvs.h>
+#include <nvs_flash.h>
 #include <new>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,8 +35,8 @@
 #include <vector>
 
 #define CYD_APP_NAME "App Update"
-#define CYD_APP_VERSION "1.0.8"
-#define CYD_APP_ICON "art/unknown.jpg"
+#define CYD_APP_VERSION "1.0.10"
+#define CYD_APP_ICON "art/app_update.png"
 #define CYD_APP_ID "app_update"
 
 namespace {
@@ -51,6 +54,7 @@ const uint8_t RELEASE_PUBLIC_KEY[crypto_sign_ed25519_PUBLICKEYBYTES] = {
 };
 
 const uint32_t HTTP_TIMEOUT_MS = 30000;
+const uint32_t SYNC_TIMEOUT_MS = 10000;
 const uint32_t CLOCK_SYNC_TIMEOUT_MS = 15000;
 const size_t MAX_JSON_BYTES = 48 * 1024;
 const uint32_t MAX_ARTIFACT_BYTES = 32UL * 1024UL * 1024UL;
@@ -68,6 +72,11 @@ const int DOWNLOAD_X = 252;
 const int DOWNLOAD_WIDTH = 62;
 const int FOOTER_TOP = 205;
 const int NAV_TOP = 214;
+const int NAV_HEIGHT = 22;
+const int NEXT_X = 124;
+const int NEXT_WIDTH = 58;
+const int RESTART_X = 258; // far from the other buttons, against accidental taps
+const int RESTART_WIDTH = 58;
 
 enum AppFilter {
     FILTER_UPDATED,
@@ -293,12 +302,13 @@ bool ensureClockSynchronized() {
 bool fetchResponse(
     const String& url,
     size_t maximumBytes,
-    std::vector<uint8_t>& body
+    std::vector<uint8_t>& body,
+    const String* postJson = nullptr
 ) {
     WiFiClient plainClient;
     NetworkClientSecure secureClient;
     HTTPClient http;
-    http.setTimeout(HTTP_TIMEOUT_MS);
+    http.setTimeout(postJson != nullptr ? SYNC_TIMEOUT_MS : HTTP_TIMEOUT_MS);
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
     if (url.startsWith("https://")) {
@@ -315,10 +325,18 @@ bool fetchResponse(
         return false;
     }
 
-    const int status = http.GET();
+    int status = 0;
+    if (postJson != nullptr) {
+        http.addHeader("Content-Type", "application/json");
+        status = http.POST(
+            reinterpret_cast<uint8_t*>(const_cast<char*>(postJson->c_str())),
+            postJson->length());
+    } else {
+        status = http.GET();
+    }
     if (status != HTTP_CODE_OK) {
         Serial.printf(
-            "[APP UPDATE] HTTP GET failed (status %d): %s\n",
+            "[APP UPDATE] HTTP request failed (status %d): %s\n",
             status, url.c_str()
         );
         http.end();
@@ -355,7 +373,7 @@ bool fetchResponse(
         );
     } else {
         Serial.printf(
-            "[APP UPDATE] HTTP GET OK: %s (%u bytes)\n",
+            "[APP UPDATE] HTTP request OK: %s (%u bytes)\n",
             url.c_str(),
             static_cast<unsigned>(body.size())
         );
@@ -364,9 +382,14 @@ bool fetchResponse(
     return success;
 }
 
-bool fetchJson(const String& url, JsonDocument& document) try {
+// Sends a POST request if there is something to post.
+bool fetchJson(
+    const String& url,
+    JsonDocument& document,
+    const String* postJson = nullptr
+) try {
     std::vector<uint8_t> body;
-    if (!fetchResponse(url, MAX_JSON_BYTES, body)) {
+    if (!fetchResponse(url, MAX_JSON_BYTES, body, postJson)) {
         return false;
     }
 
@@ -1473,6 +1496,27 @@ void drawAppRow(size_t row, size_t visibleIndex) {
     drawButton("GET", DOWNLOAD_X, y + 10, DOWNLOAD_WIDTH, 23, ILI9341_BLUE);
 }
 
+// Shows the status in up to two lines, left of the RESTART button.
+void drawStatusMessage() {
+    const int width = RESTART_X - 14;
+    const int maxCharacters = width / 6;
+    String first = statusMessage;
+    String second;
+    if (static_cast<int>(first.length()) > maxCharacters) {
+        int split = maxCharacters;
+        while (split > 0 && first[split] != ' ') {
+            --split;
+        }
+        if (split > 0) {
+            second = first.substring(split + 1);
+            first = first.substring(0, split);
+        }
+    }
+    drawFittedText(first, 8, NAV_TOP + (second.isEmpty() ? 7 : 2), width, 1,
+        ILI9341_YELLOW);
+    drawFittedText(second, 8, NAV_TOP + 13, width, 1, ILI9341_YELLOW);
+}
+
 void drawScreen() {
     rebuildVisibleApps();
     tft.fillScreen(ILI9341_BLACK);
@@ -1526,13 +1570,13 @@ void drawScreen() {
         drawButton("PREV", 4, NAV_TOP, 58, 22, ILI9341_BLUE);
         char pageText[32];
         snprintf(pageText, sizeof(pageText), "%d / %d", currentPage + 1, pageCount);
-        drawFittedText(pageText, 137, NAV_TOP + 7, 46, 1, ILI9341_WHITE);
-        drawButton("NEXT", 258, NAV_TOP, 58, 22, ILI9341_BLUE);
+        drawFittedText(pageText, 72, NAV_TOP + 7, 46, 1, ILI9341_WHITE);
+        drawButton("NEXT", NEXT_X, NAV_TOP, NEXT_WIDTH, NAV_HEIGHT, ILI9341_BLUE);
     } else {
-        drawFittedText(
-            statusMessage, 8, NAV_TOP + 7, 304, 1, ILI9341_YELLOW
-        );
+        drawStatusMessage();
     }
+    drawButton("RESTART", RESTART_X, NAV_TOP, RESTART_WIDTH, NAV_HEIGHT,
+        ILI9341_MAROON);
 }
 
 bool ensureParentDirectories(const String& relativePath) {
@@ -1999,14 +2043,19 @@ void handleTouch(int x, int y) {
         return;
     }
 
-    if (y >= NAV_TOP && y < NAV_TOP + 22) {
+    if (y >= NAV_TOP && y < NAV_TOP + NAV_HEIGHT) {
+        if (x >= RESTART_X && x < RESTART_X + RESTART_WIDTH) {
+            cydReturnToMenu(); // restarts the device
+            return;
+        }
         const int pageCount = visibleApps.empty()
             ? 1
             : static_cast<int>((visibleApps.size() + ROW_COUNT - 1) / ROW_COUNT);
         if (x < 70 && currentPage > 0) {
             --currentPage;
             drawScreen();
-        } else if (x > 248 && currentPage + 1 < pageCount) {
+        } else if (x >= NEXT_X && x < NEXT_X + NEXT_WIDTH + 8 &&
+                   currentPage + 1 < pageCount) {
             ++currentPage;
             drawScreen();
         }
@@ -2048,11 +2097,7 @@ void waitForTouchRelease() {
 }
 
 // Same format as wifi-login.cpp: [length:1][ssid]['\0'][password]['\0']...
-bool savePasswordToNvs(const String& ssid, const String& password) {
-    std::map<String, String> saved;
-    loadSavedPasswords(saved); // keep the other networks
-    saved[ssid] = password;
-
+bool savePasswordsToNvs(const std::map<String, String>& saved) {
     std::vector<uint8_t> data;
     for (const auto& entry : saved) {
         data.push_back(static_cast<uint8_t>(entry.first.length()));
@@ -2073,6 +2118,13 @@ bool savePasswordToNvs(const String& ssid, const String& password) {
     const size_t written = preferences.putBytes("keys", data.data(), data.size());
     preferences.end();
     return written == data.size();
+}
+
+bool savePasswordToNvs(const String& ssid, const String& password) {
+    std::map<String, String> saved;
+    loadSavedPasswords(saved); // keep the other networks
+    saved[ssid] = password;
+    return savePasswordsToNvs(saved);
 }
 
 // WiFi Login imports this file, so the login also works after NVS was erased.
@@ -2246,6 +2298,525 @@ void setUpWifi() {
     }
 }
 
+// Backup and sharing of the data that is stored on the device (NVS), see section 7 of
+// src/cyd-web-app/README.md. The website keeps a log of the Wi-Fi passwords and game data
+// of all devices in the family, and sends back what this device does not have.
+
+// Public, like all of this source. The website only exchanges data with devices that were
+// approved there with devices.php.
+const char FAMILY_CODE[] = "polo";
+const char SYNC_URL[] = "https://kangry.com/cyd-apps/index.php?action=sync";
+const char WIFI_NAMESPACE[] = "wifi_creds";
+const char SYNC_NAMESPACE[] = "cyd-sync"; // the key of this device
+const size_t SYNC_KEY_BYTES = 16;
+// Belongs to the menu and the system, not to games
+const char* const SYNC_IGNORED_NAMESPACES[] = {
+    WIFI_NAMESPACE, SYNC_NAMESPACE, "cyd-menu", "nvs.net80211", "phy", "dhcp_state"
+};
+// Limits of the website
+const size_t SYNC_MAX_RECORDS = 64;
+const size_t SYNC_MAX_VALUE_BYTES = 4000;
+const size_t SYNC_MAX_TOTAL_BYTES = 12 * 1024;
+const size_t SCORE_ENTRY_BYTES = 24; // name[16], uint32 score, uint32 seconds
+const size_t SCORE_OFFSET = 16;
+// The storage has about 500 entries of 32 bytes. Downloads leave this many free.
+const size_t NVS_RESERVED_ENTRIES = 120;
+const size_t MAX_WIFI_BYTES = 1000; // all saved passwords together
+
+struct NvsRecord {
+    String space; // the namespace
+    String key;
+    String type;  // "blob", "str", or "u8" to "i64"
+    std::vector<uint8_t> value;
+};
+
+const struct {
+    nvs_type_t type;
+    const char* name;
+} NVS_TYPES[] = {
+    {NVS_TYPE_BLOB, "blob"}, {NVS_TYPE_STR, "str"},
+    {NVS_TYPE_U8, "u8"}, {NVS_TYPE_I8, "i8"},
+    {NVS_TYPE_U16, "u16"}, {NVS_TYPE_I16, "i16"},
+    {NVS_TYPE_U32, "u32"}, {NVS_TYPE_I32, "i32"},
+    {NVS_TYPE_U64, "u64"}, {NVS_TYPE_I64, "i64"}
+};
+
+template <typename Number>
+bool readNvsNumber(nvs_handle_t handle, NvsRecord& record,
+    esp_err_t (*get)(nvs_handle_t, const char*, Number*)) {
+    Number number = 0;
+    if (get(handle, record.key.c_str(), &number) != ESP_OK) {
+        return false;
+    }
+    record.value.resize(sizeof(number));
+    memcpy(record.value.data(), &number, sizeof(number));
+    return true;
+}
+
+template <typename Number>
+bool writeNvsNumber(nvs_handle_t handle, const NvsRecord& record,
+    esp_err_t (*set)(nvs_handle_t, const char*, Number)) {
+    Number number = 0;
+    if (record.value.size() != sizeof(number)) {
+        return false;
+    }
+    memcpy(&number, record.value.data(), sizeof(number));
+    return set(handle, record.key.c_str(), number) == ESP_OK;
+}
+
+bool readNvsValue(nvs_handle_t handle, NvsRecord& record) {
+    const char* key = record.key.c_str();
+    const String& type = record.type;
+    if (type == "blob" || type == "str") {
+        const bool isText = type == "str"; // its length includes the final zero
+        size_t length = 0;
+        if ((isText ? nvs_get_str(handle, key, nullptr, &length)
+                    : nvs_get_blob(handle, key, nullptr, &length)) != ESP_OK ||
+            length > SYNC_MAX_VALUE_BYTES) {
+            return false;
+        }
+        record.value.resize(length);
+        return length == 0 || (isText
+            ? nvs_get_str(handle, key,
+                reinterpret_cast<char*>(record.value.data()), &length)
+            : nvs_get_blob(handle, key, record.value.data(), &length)) == ESP_OK;
+    }
+    if (type == "u8") return readNvsNumber<uint8_t>(handle, record, nvs_get_u8);
+    if (type == "i8") return readNvsNumber<int8_t>(handle, record, nvs_get_i8);
+    if (type == "u16") return readNvsNumber<uint16_t>(handle, record, nvs_get_u16);
+    if (type == "i16") return readNvsNumber<int16_t>(handle, record, nvs_get_i16);
+    if (type == "u32") return readNvsNumber<uint32_t>(handle, record, nvs_get_u32);
+    if (type == "i32") return readNvsNumber<int32_t>(handle, record, nvs_get_i32);
+    if (type == "u64") return readNvsNumber<uint64_t>(handle, record, nvs_get_u64);
+    if (type == "i64") return readNvsNumber<int64_t>(handle, record, nvs_get_i64);
+    return false;
+}
+
+bool writeNvsValue(nvs_handle_t handle, const NvsRecord& record) {
+    const char* key = record.key.c_str();
+    const String& type = record.type;
+    if (type == "blob") {
+        return nvs_set_blob(handle, key, record.value.data(),
+            record.value.size()) == ESP_OK;
+    }
+    if (type == "str") {
+        return !record.value.empty() && record.value.back() == 0 &&
+            nvs_set_str(handle, key,
+                reinterpret_cast<const char*>(record.value.data())) == ESP_OK;
+    }
+    if (type == "u8") return writeNvsNumber<uint8_t>(handle, record, nvs_set_u8);
+    if (type == "i8") return writeNvsNumber<int8_t>(handle, record, nvs_set_i8);
+    if (type == "u16") return writeNvsNumber<uint16_t>(handle, record, nvs_set_u16);
+    if (type == "i16") return writeNvsNumber<int16_t>(handle, record, nvs_set_i16);
+    if (type == "u32") return writeNvsNumber<uint32_t>(handle, record, nvs_set_u32);
+    if (type == "i32") return writeNvsNumber<int32_t>(handle, record, nvs_set_i32);
+    if (type == "u64") return writeNvsNumber<uint64_t>(handle, record, nvs_set_u64);
+    if (type == "i64") return writeNvsNumber<int64_t>(handle, record, nvs_set_i64);
+    return false;
+}
+
+// True if the storage stays free enough for the games and for Wi-Fi passwords.
+bool hasNvsRoom(size_t bytes) {
+    nvs_stats_t stats = {};
+    return nvs_get_stats(nullptr, &stats) == ESP_OK &&
+        stats.available_entries >= bytes / 32 + 4 + NVS_RESERVED_ENTRIES;
+}
+
+bool saveNvsRecord(const NvsRecord& record) {
+    if (!hasNvsRoom(record.value.size())) {
+        Serial.printf("[SYNC] No room for %s/%s\n",
+            record.space.c_str(), record.key.c_str());
+        return false;
+    }
+    nvs_handle_t handle;
+    if (nvs_open(record.space.c_str(), NVS_READWRITE, &handle) != ESP_OK) {
+        return false;
+    }
+    const bool saved =
+        writeNvsValue(handle, record) && nvs_commit(handle) == ESP_OK;
+    nvs_close(handle);
+    Serial.printf("[SYNC] %s/%s %s\n", record.space.c_str(), record.key.c_str(),
+        saved ? "stored" : "could not be stored");
+    return saved;
+}
+
+bool isSyncedNamespace(const String& space) {
+    for (const char* ignored : SYNC_IGNORED_NAMESPACES) {
+        if (space == ignored) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Lists the data of the games, without the values.
+std::vector<NvsRecord> listNvsRecords() {
+    std::vector<NvsRecord> records;
+    nvs_iterator_t iterator = nullptr;
+    esp_err_t result = nvs_entry_find(
+        NVS_DEFAULT_PART_NAME, nullptr, NVS_TYPE_ANY, &iterator);
+    while (result == ESP_OK) {
+        nvs_entry_info_t info;
+        nvs_entry_info(iterator, &info);
+        if (isSyncedNamespace(info.namespace_name)) {
+            for (const auto& type : NVS_TYPES) {
+                if (type.type == info.type) {
+                    records.push_back(
+                        {info.namespace_name, info.key, type.name, {}});
+                }
+            }
+        }
+        result = nvs_entry_next(&iterator);
+    }
+    nvs_release_iterator(iterator);
+    return records;
+}
+
+NvsRecord* findNvsRecord(std::vector<NvsRecord>& records, const NvsRecord& wanted) {
+    for (NvsRecord& record : records) {
+        if (record.space == wanted.space && record.key == wanted.key) {
+            return &record;
+        }
+    }
+    return nullptr;
+}
+
+String encodeBase64(const void* data, size_t length) {
+    size_t encodedLength = 0;
+    std::vector<unsigned char> encoded((length + 2) / 3 * 4 + 1);
+    mbedtls_base64_encode(encoded.data(), encoded.size(), &encodedLength,
+        static_cast<const unsigned char*>(data), length);
+    return String(reinterpret_cast<const char*>(encoded.data()), encodedLength);
+}
+
+bool decodeBase64(JsonVariantConst value, std::vector<uint8_t>& output) {
+    const char* text = value.as<const char*>();
+    if (text == nullptr) {
+        return false;
+    }
+    const size_t length = strlen(text);
+    size_t decodedLength = 0;
+    output.resize(length / 4 * 3 + 3);
+    if (length > 0 && mbedtls_base64_decode(output.data(), output.size(),
+        &decodedLength, reinterpret_cast<const unsigned char*>(text), length) != 0) {
+        return false;
+    }
+    output.resize(decodedLength);
+    return true;
+}
+
+bool decodeNvsRecord(JsonVariantConst value, NvsRecord& record) {
+    return getString(value["namespace"], record.space) &&
+        getString(value["key"], record.key) &&
+        getString(value["type"], record.type) &&
+        record.space.length() < NVS_NS_NAME_MAX_SIZE &&
+        record.key.length() < NVS_KEY_NAME_MAX_SIZE &&
+        isSyncedNamespace(record.space) &&
+        decodeBase64(value["value"], record.value);
+}
+
+struct SyncIdentity {
+    char device[13];             // the MAC address
+    uint8_t key[SYNC_KEY_BYTES]; // random, because a MAC address can be copied
+    bool approved;               // at the last contact with the website
+};
+
+// Reads who this device is. The key is made the first time.
+bool loadSyncIdentity(SyncIdentity& identity) {
+    const uint64_t mac = ESP.getEfuseMac(); // first byte lowest
+    for (int i = 0; i < 6; ++i) {
+        snprintf(identity.device + i * 2, 3, "%02X",
+            static_cast<unsigned>(mac >> (8 * i) & 0xFF));
+    }
+    Preferences preferences;
+    if (!preferences.begin(SYNC_NAMESPACE, false)) {
+        return false;
+    }
+    bool ready = preferences.getBytesLength("key") == SYNC_KEY_BYTES &&
+        preferences.getBytes("key", identity.key, SYNC_KEY_BYTES) == SYNC_KEY_BYTES;
+    identity.approved = ready && preferences.getBool("approved", false);
+    if (!ready) {
+        esp_fill_random(identity.key, SYNC_KEY_BYTES);
+        ready = preferences.putBytes("key", identity.key, SYNC_KEY_BYTES) ==
+            SYNC_KEY_BYTES;
+    }
+    preferences.end();
+    return ready;
+}
+
+void saveApproval(SyncIdentity& identity, bool approved) {
+    if (identity.approved == approved) {
+        return;
+    }
+    identity.approved = approved;
+    Preferences preferences;
+    if (preferences.begin(SYNC_NAMESPACE, false)) {
+        preferences.putBool("approved", approved);
+        preferences.end();
+    }
+}
+
+void addSyncIdentity(JsonDocument& request, const SyncIdentity& identity) {
+    request["family"] = FAMILY_CODE;
+    request["device"] = identity.device;
+    request["key"] = encodeBase64(identity.key, SYNC_KEY_BYTES);
+}
+
+// Sends a request, and remembers whether the website approves this device.
+bool sendSyncRequest(const String& request, SyncIdentity& identity,
+    JsonDocument& response) {
+    if (!fetchJson(SYNC_URL, response, &request) || !response["ok"].as<bool>()) {
+        return false;
+    }
+    saveApproval(identity, response["trusted"].as<bool>());
+    return true;
+}
+
+// Creates the request, and reads the values that it contains into the records.
+String createSyncRequest(const SyncIdentity& identity,
+    const std::map<String, String>& passwords, std::vector<NvsRecord>& records) {
+    JsonDocument request;
+    addSyncIdentity(request, identity);
+    const String ssid = WiFi.SSID();
+    request["ssid"] = encodeBase64(ssid.c_str(), ssid.length());
+
+    JsonArray wifi = request["wifi"].to<JsonArray>();
+    for (const auto& entry : passwords) {
+        const bool valid = !entry.first.isEmpty() && entry.first.length() <= 32 &&
+            entry.second.length() <= 64;
+        if (valid && (wifi.size() < SYNC_MAX_RECORDS - 1 || entry.first == ssid)) {
+            JsonObject network = wifi.add<JsonObject>();
+            network["ssid"] =
+                encodeBase64(entry.first.c_str(), entry.first.length());
+            network["password"] =
+                encodeBase64(entry.second.c_str(), entry.second.length());
+        }
+    }
+
+    JsonArray data = request["data"].to<JsonArray>();
+    size_t total = 0;
+    for (NvsRecord& record : records) {
+        nvs_handle_t handle;
+        if (data.size() >= SYNC_MAX_RECORDS ||
+            nvs_open(record.space.c_str(), NVS_READONLY, &handle) != ESP_OK) {
+            continue;
+        }
+        const bool read = readNvsValue(handle, record);
+        nvs_close(handle);
+        if (!read || total + record.value.size() > SYNC_MAX_TOTAL_BYTES) {
+            Serial.printf("[SYNC] Not included: %s/%s\n",
+                record.space.c_str(), record.key.c_str());
+            record.value.clear();
+            continue;
+        }
+        total += record.value.size();
+        JsonObject entry = data.add<JsonObject>();
+        entry["namespace"] = record.space;
+        entry["key"] = record.key;
+        entry["type"] = record.type;
+        entry["value"] = encodeBase64(record.value.data(), record.value.size());
+    }
+
+    String body;
+    serializeJson(request, body);
+    return body;
+}
+
+// Adds the networks that the family knows. Returns how many are new or changed.
+int applyWifiPasswords(JsonArrayConst networks, std::map<String, String> passwords) {
+    size_t bytes = 0;
+    for (const auto& entry : passwords) {
+        bytes += entry.first.length() + entry.second.length() + 3;
+    }
+    const String connected = WiFi.SSID();
+    int changes = 0;
+    for (JsonVariantConst network : networks) {
+        std::vector<uint8_t> name;
+        std::vector<uint8_t> secret;
+        if (!decodeBase64(network["ssid"], name) ||
+            !decodeBase64(network["password"], secret) ||
+            name.empty() || name.size() > 32 || secret.size() > 64 ||
+            std::count(name.begin(), name.end(), 0) > 0 ||
+            std::count(secret.begin(), secret.end(), 0) > 0) {
+            continue;
+        }
+        const String ssid(reinterpret_cast<const char*>(name.data()), name.size());
+        const String password(
+            reinterpret_cast<const char*>(secret.data()), secret.size());
+        const auto known = passwords.find(ssid);
+        if (ssid == connected || // this one works already
+            (known != passwords.end() && known->second == password)) {
+            continue;
+        }
+        const size_t added = known != passwords.end()
+            ? password.length() : ssid.length() + password.length() + 3;
+        if (bytes + added > MAX_WIFI_BYTES) {
+            continue;
+        }
+        bytes += added;
+        passwords[ssid] = password;
+        ++changes;
+    }
+    if (changes == 0) {
+        return 0;
+    }
+    return hasNvsRoom(bytes) && savePasswordsToNvs(passwords) ? changes : 0;
+}
+
+uint32_t scoreAt(const std::vector<uint8_t>& list, size_t entry) {
+    uint32_t score = 0;
+    memcpy(&score, list.data() + entry * SCORE_ENTRY_BYTES + SCORE_OFFSET,
+        sizeof(score));
+    return score;
+}
+
+// Stores the merged high scores. The game that made the list decides its length.
+bool applyScores(NvsRecord merged, NvsRecord* local) {
+    if (merged.type != "blob" || merged.value.empty() ||
+        merged.value.size() % SCORE_ENTRY_BYTES != 0) {
+        return false;
+    }
+    if (local != nullptr) {
+        const size_t length = local->value.size();
+        if (local->type != "blob" || length == 0 ||
+            length % SCORE_ENTRY_BYTES != 0 || length > merged.value.size()) {
+            return false; // something else, or not uploaded
+        }
+        merged.value.resize(length);
+        if (merged.value == local->value) {
+            return false;
+        }
+        // No place can have a lower score than before
+        for (size_t i = 0; i < length / SCORE_ENTRY_BYTES; ++i) {
+            if (scoreAt(merged.value, i) < scoreAt(local->value, i)) {
+                Serial.println("[SYNC] Merged scores are incomplete, ignored");
+                return false;
+            }
+        }
+    }
+    return saveNvsRecord(merged);
+}
+
+bool askRestore(const String& game, const String& date) {
+    tft.fillScreen(ILI9341_BLACK);
+    tft.setTextWrap(false);
+    drawFittedText("Restore saved game?", 8, 20, 304, 2, ILI9341_WHITE);
+    drawFittedText(game, 8, 56, 304, 2, ILI9341_CYAN);
+    drawFittedText("Not on this device any more. Saved on " + date + ".",
+        8, 86, 304, 1, ILI9341_WHITE);
+    drawButton("RESTORE", 20, 130, 130, 50, ILI9341_DARKGREEN, 2);
+    drawButton("NO", 170, 130, 130, 50, ILI9341_DARKGREY, 2);
+    waitForTouchRelease();
+    while (true) {
+        int x = 0;
+        int y = 0;
+        if (readTouch(x, y) && y >= 130 && y < 180) {
+            if (x >= 20 && x < 150) {
+                waitForTouchRelease();
+                return true;
+            }
+            if (x >= 170 && x < 300) {
+                waitForTouchRelease();
+                return false;
+            }
+        }
+        delay(20);
+    }
+}
+
+// Offers the data that this device had before. Existing data is never replaced.
+int restoreBackup(JsonArrayConst backup, std::vector<NvsRecord>& records) {
+    std::map<String, bool> answers; // one question for each game
+    int restored = 0;
+    for (JsonVariantConst value : backup) {
+        NvsRecord record;
+        if (!decodeNvsRecord(value, record) ||
+            findNvsRecord(records, record) != nullptr) {
+            continue;
+        }
+        if (answers.count(record.space) == 0) {
+            String date;
+            getString(value["date"], date);
+            answers[record.space] = askRestore(record.space, date);
+        }
+        if (answers[record.space] && saveNvsRecord(record)) {
+            ++restored;
+        }
+    }
+    return restored;
+}
+
+// Returns a short report for the screen. A problem here must never stop App Update.
+String syncDeviceData() try {
+    const char failed[] = "No backup: the website did not accept it.";
+    SyncIdentity identity = {};
+    if (!loadSyncIdentity(identity)) {
+        return "No backup: the storage of the device is full.";
+    }
+    if (!identity.approved) {
+        // Do not send any passwords before the website knows this device
+        JsonDocument hello;
+        JsonDocument answer;
+        addSyncIdentity(hello, identity);
+        hello["hello"] = true;
+        String request;
+        serializeJson(hello, request);
+        if (!sendSyncRequest(request, identity, answer)) {
+            return failed;
+        }
+    }
+    const String notApproved =
+        String("No backup: approve device ") + identity.device + " first.";
+    if (!identity.approved) {
+        return notApproved;
+    }
+
+    std::map<String, String> passwords;
+    loadSavedPasswords(passwords);
+    std::vector<NvsRecord> records = listNvsRecords();
+    JsonDocument response;
+    {
+        const String request = createSyncRequest(identity, passwords, records);
+        Serial.printf("[SYNC] Sending %u networks and %u records (%u bytes)\n",
+            static_cast<unsigned>(passwords.size()),
+            static_cast<unsigned>(records.size()),
+            static_cast<unsigned>(request.length()));
+        if (!sendSyncRequest(request, identity, response)) {
+            return failed;
+        }
+    }
+    if (!identity.approved) {
+        return notApproved;
+    }
+
+    const int networks =
+        applyWifiPasswords(response["wifi"].as<JsonArrayConst>(), passwords);
+    int scores = 0;
+    // The games on this device first, in case there is no room for the others
+    for (const bool onDevice : {true, false}) {
+        for (JsonVariantConst value : response["scores"].as<JsonArrayConst>()) {
+            NvsRecord merged;
+            if (!decodeNvsRecord(value, merged)) {
+                continue;
+            }
+            NvsRecord* local = findNvsRecord(records, merged);
+            if ((local != nullptr) == onDevice && applyScores(merged, local)) {
+                ++scores;
+            }
+        }
+    }
+    const int restored =
+        restoreBackup(response["backup"].as<JsonArrayConst>(), records);
+
+    String report = "Backup OK.";
+    if (networks > 0) report += " New Wi-Fi: " + String(networks) + ".";
+    if (scores > 0) report += " New scores: " + String(scores) + ".";
+    if (restored > 0) report += " Restored: " + String(restored) + ".";
+    return report;
+} catch (const std::bad_alloc&) {
+    return "No backup: not enough memory.";
+}
+
 void failAndWait(const char* title, const String& detail) {
     showError(title, detail);
     while (true) {
@@ -2278,6 +2849,14 @@ void setup() {
         failAndWait("Crypto unavailable", "Could not initialize signature verification.");
     }
 
+    // Not after a crash: App Update must always be able to install a newer version
+    String syncReport;
+    if (!isSafeMode()) {
+        drawStatusScreen("Saving and sharing game data...");
+        syncReport = syncDeviceData();
+        Serial.println(syncReport);
+    }
+
     drawStatusScreen("Reading installed applications...");
     if (!readInstalledApps()) {
         failAndWait("SD card error", "Could not read the SD card root.");
@@ -2290,7 +2869,7 @@ void setup() {
 
     statusMessage = isSafeMode()
         ? "Restarted after a crash: only App Update is listed."
-        : "Catalog loaded.";
+        : syncReport;
     if (isUpdaterMissingOnSd()) {
         currentFilter = FILTER_NEW;
         if (!isSafeMode()) {

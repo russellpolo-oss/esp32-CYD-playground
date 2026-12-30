@@ -21,6 +21,8 @@ The SQL creates:
 - `cyd_releases`: one record per application/version
 - `cyd_artifacts`: BLOB content and metadata for each release component
 
+`index.php` creates `cyd_devices` and `cyd_device_data` itself, see section 7.
+
 ## 2. Configure PHP
 
 Copy `config.php.example` to `config.php` and edit:
@@ -69,6 +71,7 @@ an additional request-body limit.
 - `POST index.php?action=stored` — takes a JSON list of SHA256 values in the form field
   `sha256` and returns the ones already stored, with the PHP upload limits
 - `POST index.php?action=upload` — signature-authenticated multipart upload
+- `POST index.php?action=sync` — backup and sharing of the data on a device, section 7
 
 ## 5. Upload request format
 
@@ -151,7 +154,67 @@ Rules for later changes:
 From 1.0.4, App Update also skips an application that does not fit in memory, and lists
 only itself after a crash.
 
+## 7. Backup and sharing of device data
+
+After it connects, App Update sends the Wi-Fi passwords and the game data in the device's
+storage (NVS) to `action=sync`. The settings of the menu and the system are left out. The
+answer contains what the device can use:
+
+| Data | Stored | Sent back |
+| --- | --- | --- |
+| Wi-Fi passwords | one row per network and password | the current password of every network of the family |
+| High scores | one row per score | the best 10 of the family for each game |
+| Other game data | one row per change | only to the same device, which asks before it restores something it has lost |
+
+Only approved devices take part, see below. Everything is in the table `cyd_device_data`, with the family code, the MAC address of the
+device and the time. Rows are only added, never changed or deleted. A value that is there
+already is not stored again.
+
+The first request creates the tables. The database user needs the `CREATE` permission for
+that. If it does not have it, run this as an administrator:
+
+```sql
+GRANT CREATE ON cyd_repository.* TO 'cyd_repo_user'@'localhost';
+```
+
+**Current password.** If devices know different passwords for a network, the latest one that
+a device has really connected with is used (`verified` = 1).
+
+**High scores.** A game takes part if it stores its list as the blob `scores` in its own
+namespace: up to 10 entries of 24 bytes with `char name[13]`, 3 unused bytes,
+`uint32_t score` and `uint32_t seconds`, best score first and score 0 for an empty place.
+See `HighScore` in `src/blaster_ads1115.cpp`. An equal name, score and time counts as the
+same result.
+
+**Approving devices.** The family code is in the public source code, so it does not protect
+anything. The table `cyd_devices` lists the devices that have run App Update, and only the
+ones you trust can store or get data. Copy `devices.php` next to `index.php` and run it on
+the server:
+
+```bash
+php devices.php                  # lists the devices and asks what to change
+php devices.php list
+php devices.php trust 3          # number in the list, or the MAC address
+php devices.php untrust 3
+```
+
+App Update shows the MAC address of a device that is not approved yet. Run App Update on it
+again after you have approved it.
+
+A MAC address can be copied, so each device also makes a random key and keeps it in its
+storage. The table contains the hash of the key. If the storage was erased, the device has
+a new key and is listed again as a new one, which has to be approved. It then gets its own
+backup, because that belongs to the MAC address.
+
+A device that is not trusted any more keeps the passwords it already has. Change them on
+your router if the device was lost.
+
+`family_codes` in `config.php` lists the families that can use the website. Without it, only
+`polo` can.
+
 ## Important security notes
+
+- `cyd_device_data` contains readable Wi-Fi passwords. Protect the database and its backups.
 
 - Use HTTPS for uploads and public downloads.
 - Keep the private signing key off the server.
